@@ -1,0 +1,197 @@
+//! Public data types, security budgets, and flat-arena PDF object representation.
+
+/// Pre-allocation security budgets enforced during parsing, decoding, and extraction.
+pub struct PdfLimits {
+	pub maxInputBytes: I64 = 134217728
+	pub maxObjects: I64 = 200000
+	pub maxPages: I64 = 10000
+	pub maxNestDepth: I64 = 64
+	pub maxContentDepth: I64 = 64
+	pub maxStreamBytes: I64 = 67108864
+	pub maxTotalDecodedBytes: I64 = 268435456
+	pub maxObjStmObjects: I64 = 10000
+	pub maxCmapEntries: I64 = 65536
+	pub maxXrefRevisions: I64 = 64
+	pub maxRenderWidth: I64 = 4096
+	pub maxRenderHeight: I64 = 4096
+	pub maxRefFollowDepth: I64 = 32
+}
+
+def PdfLimits {
+	/// Returns default balanced security limits suitable for untrusted documents.
+	pub fun Default() -> PdfLimits {
+		PdfLimits{}
+	}
+
+	/// Validates that all budget limits are strictly positive and consistent.
+	pub fun Validate(self) -> Unit ! PdfError {
+		if self.maxInputBytes < 1 || self.maxObjects < 1 || self.maxPages < 1 {
+			return .Err(PdfError.New(.InvalidArgument, "maxInputBytes, maxObjects, and maxPages must be >= 1"))
+		}
+		if self.maxNestDepth < 1 || self.maxContentDepth < 1 || self.maxRefFollowDepth < 1 {
+			return .Err(PdfError.New(.InvalidArgument, "depth limits must be >= 1"))
+		}
+		if self.maxStreamBytes < 1 || self.maxTotalDecodedBytes < 1 {
+			return .Err(PdfError.New(.InvalidArgument, "stream byte limits must be >= 1"))
+		}
+		if self.maxStreamBytes > self.maxTotalDecodedBytes {
+			return .Err(PdfError.New(.InvalidArgument, "maxStreamBytes cannot exceed maxTotalDecodedBytes"))
+		}
+		if self.maxObjStmObjects < 0 || self.maxCmapEntries < 0 || self.maxXrefRevisions < 1 {
+			return .Err(PdfError.New(.InvalidArgument, "invalid table/revision limit"))
+		}
+		if self.maxRenderWidth < 1 || self.maxRenderHeight < 1 {
+			return .Err(PdfError.New(.InvalidArgument, "render dimensions must be >= 1"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Parser options passed to `PdfDocument.Parse`.
+pub struct PdfOptions {
+	pub limits: PdfLimits = PdfLimits.Default()
+	pub strictXref: Bool = false
+}
+
+/// Flat-arena PDF object representation (no direct recursive enum variants).
+pub enum PdfObject {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Real(F64)
+	Name(String)
+	Str(List[U8])
+	Ref(I64, I64)
+	Array(List[I32])
+	Dict(List[struct(String, I32)])
+	Stream(I32, List[U8])
+}
+
+/// Metadata and box geometry for a single PDF page (0-based index).
+pub struct PdfPage {
+	pub index: I64
+	pub widthPt: F64
+	pub heightPt: F64
+	pub rotationDeg: I32 = 0
+	pub mediaBox: Array[F64, 4]
+	pub cropBox: Array[F64, 4]
+	pub objNum: I64
+}
+
+/// Extracted text run positioned in PDF user-space points.
+pub struct TextSpan {
+	pub pageIndex: I64
+	pub text: String
+	pub x: F64
+	pub y: F64
+	pub width: F64
+	pub height: F64
+	pub fontSize: F64
+	pub fontName: String = ""
+}
+
+/// Flattened document outline (bookmark) entry with arena child indices.
+pub struct PdfOutlineItem {
+	pub title: String
+	pub pageIndex: I64 = -1
+	pub depth: I32 = 0
+	pub children: List[I32] = []
+}
+
+/// Basic AcroForm interactive field entry.
+pub struct PdfFormField {
+	pub name: String
+	pub fieldType: String
+	pub value: String
+	pub pageIndex: I64 = -1
+}
+
+/// Standard `/Info` dictionary document metadata.
+pub struct PdfMetadata {
+	pub title: String = ""
+	pub author: String = ""
+	pub subject: String = ""
+	pub keywords: String = ""
+	pub creator: String = ""
+	pub producer: String = ""
+}
+
+/// Reserved RGBA8888 rendered page container for `pdf@0.2.0`.
+pub struct PdfRenderedPage {
+	pub width: I64
+	pub height: I64
+	pub pixels: List[U8]
+}
+
+/// Internal page metadata including object references for content extraction.
+struct PageInternal {
+	page: PdfPage
+	contentsIdx: I32
+	contentsObjNum: I64
+	resourcesObjIdx: I32
+	resourcesObjNum: I64
+}
+
+/// Mutable budget counter tracking total decoded stream bytes per operation.
+struct DecodeBudget {
+	maxStreamBytes: I64
+	maxTotalBytes: I64
+	usedBytes: I64
+}
+
+def DecodeBudget {
+	fun New(limits: PdfLimits) -> DecodeBudget {
+		DecodeBudget{
+			maxStreamBytes: limits.maxStreamBytes
+			maxTotalBytes: limits.maxTotalDecodedBytes
+			usedBytes: 0
+		}
+	}
+
+	fun Remaining(self) -> I64 {
+		let remTotal = self.maxTotalBytes - self.usedBytes
+		if remTotal <= 0 {
+			return 0
+		}
+		if remTotal < self.maxStreamBytes {
+			remTotal
+		} else {
+			self.maxStreamBytes
+		}
+	}
+
+	fun Consume(var self, n: I64) -> Unit ! PdfError {
+		if n < 0 {
+			return .Err(PdfError.New(.CorruptStream, "negative decoded byte count"))
+		}
+		if n > self.maxStreamBytes {
+			return .Err(PdfError.New(.LimitExceeded, "stream exceeds maxStreamBytes"))
+		}
+		if self.usedBytes > self.maxTotalBytes - n {
+			return .Err(PdfError.New(.LimitExceeded, "decoded bytes exceed maxTotalDecodedBytes"))
+		}
+		self.usedBytes += n
+		.Ok(.())
+	}
+}
+
+fun OptI64Or(opt: ?I64, fallback: I64) -> I64 {
+	match opt {
+		.Some(v) => v
+		.None => fallback
+	}
+}
+
+fun OptF64Or(opt: ?F64, fallback: F64) -> F64 {
+	match opt {
+		.Some(v) => v
+		.None => fallback
+	}
+}
+
+fun ResStrOr(res: String ! PdfError, fallback: String) -> String {
+	match res {
+		.Ok(v) => v
+		.Err(_) => fallback
+	}
+}

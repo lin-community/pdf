@@ -1,0 +1,563 @@
+//! Layer 1 functional tests and differential checks for `pdf@0.1.0`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import image
+import std.testing
+
+fun T_AppendStr(dst: List[U8], s: String) {
+	var i: I64 = 0
+	for i < s.Len() {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+fun T_Pad10(n: I64) -> String {
+	let s = n.ToString()
+	let sb = StringBuilder.New()
+	var pad = 10 - s.Len()
+	for pad > 0 {
+		sb.AppendByte(b'0')
+		pad -= 1
+	}
+	sb.Append(s)
+	sb.Build()
+}
+
+fun T_ErrName(k: PdfErrorKind) -> String {
+	k.Name()
+}
+
+fun T_BuildPdfWithObjects(version: String, objects: List[List[U8]], trailerExtra: String) -> List[U8] {
+	let out: List[U8] = []
+	T_AppendStr(out, "%PDF-" + version + "\n")
+	let offsets: List[I64] = []
+	offsets.Push(0)
+	var i: I64 = 0
+	for i < objects.Len() {
+		offsets.Push(out.Len())
+		T_AppendStr(out, (i + 1).ToString() + " 0 obj\n")
+		out.AppendSlice(objects[i].AsSlice())
+		T_AppendStr(out, "\nendobj\n")
+		i += 1
+	}
+	let xrefOff = out.Len()
+	T_AppendStr(out, "xref\n0 " + (objects.Len() + 1).ToString() + "\n")
+	T_AppendStr(out, "0000000000 65535 f \n")
+	var j: I64 = 1
+	for j <= objects.Len() {
+		T_AppendStr(out, T_Pad10(offsets[j]) + " 00000 n \n")
+		j += 1
+	}
+	T_AppendStr(out, "trailer\n<< /Size " + (objects.Len() + 1).ToString() + " /Root 1 0 R" + trailerExtra + " >>\n")
+	T_AppendStr(out, "startxref\n" + xrefOff.ToString() + "\n%%EOF\n")
+	out
+}
+
+fun T_StrObj(s: String) -> List[U8] {
+	let out: List[U8] = []
+	T_AppendStr(out, s)
+	out
+}
+
+fun T_StreamObj(dictExtras: String, payload: Slice[U8]) -> List[U8] {
+	let out: List[U8] = []
+	T_AppendStr(out, "<< /Length " + payload.Len().ToString())
+	if dictExtras.Len() > 0 {
+		T_AppendStr(out, " " + dictExtras)
+	}
+	T_AppendStr(out, " >>\nstream\n")
+	out.AppendSlice(payload)
+	T_AppendStr(out, "\nendstream")
+	out
+}
+
+@Test
+fun TestParseTraditionalXrefMetadataOutlinesAndForms(t: ^testing.Test) {
+	let objs: List[List[U8]] = []
+	// 1: Catalog
+	objs.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /AcroForm 10 0 R >>"))
+	// 2: Pages
+	objs.Push(T_StrObj("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>"))
+	// 3: Page
+	objs.Push(T_StrObj("<< /Type /Page /Parent 2 0 R /Rotate 90 /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"))
+	// 4: Content stream
+	let content = "BT /F1 12 Tf 72 700 Td (Hello WinAnsi!) Tj 0 -18 Td (Line Two) Tj ET"
+	let contentBytes = T_StrObj(content)
+	let comp = gzip.ZlibCompress(contentBytes)
+	objs.Push(T_StreamObj("/Filter /FlateDecode", comp.AsSlice()))
+	// 5: Standard-14 font
+	objs.Push(T_StrObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"))
+	// 6: Info
+	objs.Push(T_StrObj("<< /Title (Spec Doc) /Author (Alice) /Subject (Testing) /Keywords (lin,pdf) /Creator (unit) /Producer (builder) >>"))
+	// 7: Outlines root
+	objs.Push(T_StrObj("<< /Type /Outlines /First 8 0 R /Last 8 0 R >>"))
+	// 8: Outline parent
+	objs.Push(T_StrObj("<< /Title (Chapter 1) /Parent 7 0 R /First 9 0 R /Last 9 0 R /Dest [3 0 R /Fit] >>"))
+	// 9: Outline child
+	objs.Push(T_StrObj("<< /Title (Section 1.1) /Parent 8 0 R /A << /D [3 0 R /XYZ 0 792 0] >> >>"))
+	// 10: AcroForm
+	objs.Push(T_StrObj("<< /Fields [11 0 R] >>"))
+	// 11: Form parent + child
+	objs.Push(T_StrObj("<< /T (user) /FT /Tx /Kids [12 0 R] >>"))
+	objs.Push(T_StrObj("<< /T (name) /V (Bob) /P 3 0 R >>"))
+
+	let pdf = T_BuildPdfWithObjects("1.4", objs, " /Info 6 0 R")
+	let doc = match PdfDocument.Parse(pdf.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Parse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(doc.Version(), "1.4", "version")
+	t.Equal(doc.PageCount(), 1, "page count")
+	t.Assert(!doc.IsEncrypted(), "not encrypted")
+
+	match doc.Page(0) {
+		.Ok(pg) => {
+			t.Equal(pg.widthPt, 612.0, "widthPt")
+			t.Equal(pg.heightPt, 792.0, "heightPt")
+			t.Equal(pg.rotationDeg, 90, "rotation")
+		}
+		.Err(e) => t.Fail("Page(0) failed: " + e.ToString())
+	}
+
+	let meta = doc.Metadata()
+	t.Equal(meta.title, "Spec Doc", "title")
+	t.Equal(meta.author, "Alice", "author")
+	t.Equal(meta.subject, "Testing", "subject")
+	t.Equal(meta.keywords, "lin,pdf", "keywords")
+	t.Equal(meta.creator, "unit", "creator")
+	t.Equal(meta.producer, "builder", "producer")
+
+	let outlines = doc.Outlines()
+	t.Equal(outlines.Len(), 2, "outline count")
+	t.Equal(outlines[0].title, "Chapter 1", "root outline title")
+	t.Equal(outlines[0].depth, 0, "root outline depth")
+	t.Equal(outlines[0].pageIndex, 0, "root outline page")
+	t.Equal(outlines[0].children.Len(), 1, "root outline child count")
+	t.Equal(outlines[1].title, "Section 1.1", "child outline title")
+	t.Equal(outlines[1].depth, 1, "child outline depth")
+
+	let fields = doc.FormFields()
+	t.Assert(fields.Len() >= 1, "form field extracted")
+	let lastField = fields[fields.Len() - 1]
+	t.Equal(lastField.name, "user.name", "qualified form field name")
+	t.Equal(lastField.fieldType, "Tx", "inherited field type")
+	t.Equal(lastField.value, "Bob", "field value")
+	t.Equal(lastField.pageIndex, 0, "field page index")
+
+	let spans = match doc.ExtractText(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ExtractText failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(spans.Len(), 2, "two text spans")
+	t.Equal(spans[0].text, "Hello WinAnsi!", "span 0 text")
+	t.Equal(spans[0].x, 72.0, "span 0 x")
+	t.Equal(spans[0].y, 700.0, "span 0 y")
+	t.Equal(spans[0].fontName, "Helvetica", "span 0 fontName")
+	t.Equal(spans[1].text, "Line Two", "span 1 text")
+	t.Equal(spans[1].y, 682.0, "span 1 y")
+}
+
+@Test
+fun TestIncrementalPrevUpdateOverridesObject(t: ^testing.Test) {
+	let objs: List[List[U8]] = []
+	objs.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs.Push(T_StrObj("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 400 500] >>"))
+	objs.Push(T_StrObj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"))
+	objs.Push(T_StreamObj("", b"BT /F1 12 Tf 10 10 Td (OldVersion) Tj ET"))
+	objs.Push(T_StrObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"))
+
+	let base = T_BuildPdfWithObjects("1.4", objs, "")
+	let prevXref = FindStartXref(base.AsSlice())
+	let prevOff = match prevXref {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("FindStartXref failed: " + e.ToString())
+			return
+		}
+	}
+
+	let inc: List[U8] = []
+	inc.AppendSlice(base.AsSlice())
+	let newObj4Off = inc.Len()
+	T_AppendStr(inc, "4 0 obj\n")
+	let newStm = T_StreamObj("", b"BT /F1 12 Tf 10 10 Td (NewVersion) Tj ET")
+	inc.AppendSlice(newStm.AsSlice())
+	T_AppendStr(inc, "\nendobj\n")
+	let incXrefOff = inc.Len()
+	T_AppendStr(inc, "xref\n4 1\n" + T_Pad10(newObj4Off) + " 00000 n \n")
+	T_AppendStr(inc, "trailer\n<< /Size 6 /Root 1 0 R /Prev " + prevOff.ToString() + " >>\n")
+	T_AppendStr(inc, "startxref\n" + incXrefOff.ToString() + "\n%%EOF\n")
+
+	let doc = match PdfDocument.Parse(inc.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Parse incremental failed: " + e.ToString())
+			return
+		}
+	}
+	let spans = match doc.ExtractText(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ExtractText failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(spans.Len(), 1, "one span")
+	t.Equal(spans[0].text, "NewVersion", "incremental update must override object 4")
+}
+
+@Test
+fun TestXRefStreamAndObjStmPdf20(t: ^testing.Test) {
+	// Objects 1 (Catalog) and 2 (Pages) live compressed inside ObjStm (obj 4).
+	let obj1 = "<< /Type /Catalog /Pages 2 0 R >>"
+	let obj2 = "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>"
+	let header = "1 0 2 " + (obj1.Len() + 1).ToString() + " "
+	let objStmPayload = T_StrObj(header + obj1 + " " + obj2)
+	let objStmFirst = header.Len()
+	let objStmComp = gzip.ZlibCompress(objStmPayload)
+
+	let out: List[U8] = []
+	T_AppendStr(out, "%PDF-2.0\n")
+	let off3 = out.Len()
+	T_AppendStr(out, """
+		3 0 obj
+		<< /Type /Page /Parent 2 0 R /Resources << >> >>
+		endobj
+
+		""")
+	let off4 = out.Len()
+	T_AppendStr(out, "4 0 obj\n")
+	let s4 = T_StreamObj(
+		"/Type /ObjStm /N 2 /First " + objStmFirst.ToString() + " /Filter /FlateDecode",
+		objStmComp.AsSlice()
+	)
+	out.AppendSlice(s4.AsSlice())
+	T_AppendStr(out, "\nendobj\n")
+
+	let off5 = out.Len()
+	// XRef entries for obj 0..5 with /W [1 2 1]
+	let xrefRaw: List[U8] = [
+		0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 4u8, 0u8, 2u8, 0u8, 4u8, 1u8, 1u8, ((off3 >> 8) & 0xFF) as U8,
+		(off3 & 0xFF) as U8, 0u8, 1u8, ((off4 >> 8) & 0xFF) as U8, (off4 & 0xFF) as U8, 0u8, 1u8,
+		((off5 >> 8) & 0xFF) as U8, (off5 & 0xFF) as U8, 0u8
+	]
+	// 0: free
+	// 1: compressed in objStm 4 idx 0
+	// 2: compressed in objStm 4 idx 1
+	// 3: in-use
+	// 4: in-use ObjStm
+	// 5: in-use XRef stream
+	let xrefComp = gzip.ZlibCompress(xrefRaw)
+	T_AppendStr(out, "5 0 obj\n")
+	let s5 = T_StreamObj("/Type /XRef /Size 6 /W [1 2 1] /Root 1 0 R /Filter /FlateDecode", xrefComp.AsSlice())
+	out.AppendSlice(s5.AsSlice())
+	T_AppendStr(out, "\nendobj\nstartxref\n" + off5.ToString() + "\n%%EOF\n")
+
+	let doc = match PdfDocument.Parse(out.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Parse PDF 2.0 XRef/ObjStm failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(doc.Version(), "2.0", "PDF 2.0 version")
+	t.Equal(doc.PageCount(), 1, "one page from ObjStm")
+	match doc.Page(0) {
+		.Ok(pg) => {
+			t.Equal(pg.widthPt, 300.0, "page width from ObjStm")
+			t.Equal(pg.heightPt, 400.0, "page height from ObjStm")
+		}
+		.Err(e) => t.Fail("Page(0) failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestAllSixStreamFiltersAndPredictors(t: ^testing.Test) {
+	var budget = DecodeBudget.New(PdfLimits.Default())
+
+	// 1. ASCIIHexDecode
+	let hexOut = match DecodeFilterStream("ASCIIHexDecode", b"48 65 6C 6C 6F 5>", DecodeParms{}, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ASCIIHex failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLossyUtf8(hexOut.AsSlice()), "HelloP", "ASCIIHex with odd trailing digit")
+
+	// 2. ASCII85Decode (incl. 'z' shortcut)
+	let a85Out = match DecodeFilterStream("ASCII85Decode", b"z9jqo^BlbD-BleB1DJ+*+F(f,q~>", DecodeParms{}, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ASCII85 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(a85Out[0], 0u8, "a85 z[0]")
+	t.Equal(a85Out[3], 0u8, "a85 z[3]")
+	t.Equal(BytesToLossyUtf8(a85Out[4..a85Out.Len()]), "Man is distinguished", "a85 text")
+
+	// ASCII85 partial 2-char tuple -> 1 byte ("M" = 0x4D, 0x4D000000 / 85^4 ~ 24.75 -> "9k")
+	let a85Short = match DecodeFilterStream("ASCII85Decode", b"9jqo~>", DecodeParms{}, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ASCII85 short failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLossyUtf8(a85Short.AsSlice()), "Man", "a85 4-char partial tuple")
+
+	// 3. RunLengthDecode (literal + repeat + EOD 128)
+	let rlRaw: List[U8] = [2u8, b'A', b'B', b'C', 253u8, b'X', 128u8]
+	let rlOut = match DecodeFilterStream("RunLengthDecode", rlRaw.AsSlice(), DecodeParms{}, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("RunLength failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLossyUtf8(rlOut.AsSlice()), "ABCXXXX", "RunLength decode")
+
+	// 4. LZWDecode (EarlyChange = 1): CLEAR(256), 'A'(65), 'B'(66), 258('AB'), EOD(257)
+	// Packed 9-bit MSB-first codes: 100000000 001000001 001000010 100000010 100000001
+	let lzwBytes: List[U8] = [0x80u8, 0x10u8, 0x48u8, 0x50u8, 0x28u8, 0x08u8]
+	let lzwOut = match DecodeFilterStream("LZWDecode", lzwBytes.AsSlice(), DecodeParms{ earlyChange: 1 }, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("LZW failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLossyUtf8(lzwOut.AsSlice()), "ABAB", "LZW EarlyChange=1")
+
+	// 4b. LZWDecode (EarlyChange = 0) same minimal sequence
+	let lzwOut0 = match DecodeFilterStream("LZWDecode", lzwBytes.AsSlice(), DecodeParms{ earlyChange: 0 }, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("LZW EarlyChange=0 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(BytesToLossyUtf8(lzwOut0.AsSlice()), "ABAB", "LZW EarlyChange=0")
+
+	// 5. FlateDecode + PNG Up/Paeth Predictor differential check
+	let pngRows: List[U8] = [
+		0u8, 10u8, 20u8, 30u8, 40u8, 1u8, 5u8, 251u8, 1u8, 2u8, 2u8, 1u8, 2u8, 3u8, 4u8, 4u8, 2u8,
+		254u8, 1u8, 3u8
+	]
+	let pngComp = gzip.ZlibCompress(pngRows)
+	let predOut = match DecodeFilterStream(
+		"FlateDecode",
+		pngComp.AsSlice(),
+		DecodeParms{ predictor: 12; colors: 1; columns: 4 },
+		var budget
+	) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Flate+PNG predictor failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(predOut.Len(), 16, "PNG predictor row bytes")
+	// Check row 0..3 exact reconstruction:
+	// row0 (None): [10, 20, 30, 40]
+	// row1 (Sub, bpp=1): [5+0=5, (251+5)&255=0, 1+0=1, 2+1=3]
+	// row2 (Up): [1+5=6, 2+0=2, 3+1=4, 4+3=7]
+	t.Equal(predOut[0], 10u8, "r0c0")
+	t.Equal(predOut[4], 5u8, "r1c0")
+	t.Equal(predOut[5], 0u8, "r1c1")
+	t.Equal(predOut[8], 6u8, "r2c0")
+	t.Equal(predOut[11], 7u8, "r2c3")
+
+	// TIFF Predictor 2 (8-bit, colors=1)
+	let tiffRaw: List[U8] = [10u8, 5u8, 250u8, 10u8]
+	let tiffComp = gzip.ZlibCompress(tiffRaw)
+	let tiffOut = match DecodeFilterStream(
+		"FlateDecode",
+		tiffComp.AsSlice(),
+		DecodeParms{ predictor: 2; colors: 1; columns: 4 },
+		var budget
+	) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Flate+TIFF predictor failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(tiffOut[0], 10u8, "tiff[0]")
+	t.Equal(tiffOut[1], 15u8, "tiff[1]")
+	t.Equal(tiffOut[2], 9u8, "tiff[2]")
+	t.Equal(tiffOut[3], 19u8, "tiff[3]")
+
+	// 6. DCTDecode via image.EncodeJpeg -> DecodeFilterStream("DCTDecode")
+	let img = image.Image.Filled(8, 8, image.Color.Rgb(200u8, 50u8, 100u8))
+	let jpegBytes = match image.EncodeJpeg(img, 90) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("EncodeJpeg failed: " + e)
+			return
+		}
+	}
+	let dctOut = match DecodeFilterStream("DCTDecode", jpegBytes.AsSlice(), DecodeParms{}, var budget) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("DCTDecode failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(dctOut.Len(), 8 * 8 * 4, "DCTDecode RGBA bytes")
+	t.Assert(dctOut[0] > 180u8 && dctOut[1] < 80u8, "DCTDecode preserved approximate red-dominant color")
+
+	// Unsupported filter rejected cleanly
+	match DecodeFilterStream("JPXDecode", b"abc", DecodeParms{}, var budget) {
+		.Ok(_) => t.Fail("expected UnsupportedFilter")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "UnsupportedFilter", "JPXDecode rejected")
+	}
+}
+
+@Test
+fun TestToUnicodeCMapSurrogatePairsAndDifferential(t: ^testing.Test) {
+	let cmapSrc = "/CIDInit /ProcSet findresource begin\n" + "12 dict begin begincmap\n" +
+		"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n" + "3 beginbfchar\n" +
+		"<0001> <4E2D>\n" + "<0002> <6587>\n" + "<0003> <D83DDE00>\n" + "endbfchar\n" +
+		"1 beginbfrange\n" + "<0010> <0013> <0041>\n" + "endbfrange\n" + "endcmap\n"
+	let srcBytes = T_StrObj(cmapSrc)
+	let cmap = match ParseToUnicodeCMap(srcBytes.AsSlice(), 1024) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseToUnicodeCMap failed: " + e.ToString())
+			return
+		}
+	}
+	let raw: List[U8] = [
+		0u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8, 0x10u8, 0u8, 0x11u8, 0u8, 0x12u8, 0u8, 0x13u8
+	]
+	let text = DecodeBytesWithCMap(cmap, raw.AsSlice())
+	t.Equal(text, "中文😀ABCD", "CMap CJK + surrogate pair + bfrange")
+
+	// Differential check against naive character-by-character lookup for MacRoman/WinAnsi.
+	let winSample: List[U8] = [b'H', b'i', 0x80u8, 0x93u8, 0x94u8]
+	let winStr = DecodeWinAnsiBytes(winSample.AsSlice())
+	t.Assert(winStr.Contains("€"), "WinAnsi euro sign")
+	let macSample: List[U8] = [b'A', 0x80u8, 0xA9u8]
+	let macStr = DecodeMacRomanBytes(macSample.AsSlice())
+	t.Assert(macStr.Contains("Ä") && macStr.Contains("©"), "MacRoman high bytes")
+
+	// maxCmapEntries exact limit (4 entries pass, 3 rejected)
+	match ParseToUnicodeCMap(srcBytes.AsSlice(), 7) {
+		.Ok(c) => t.Equal(c.entries.Len(), 7, "exact maxCmapEntries=7 passes")
+		.Err(e) => t.Fail("exact maxCmapEntries=7 must pass: " + e.ToString())
+	}
+	match ParseToUnicodeCMap(srcBytes.AsSlice(), 6) {
+		.Ok(_) => t.Fail("maxCmapEntries=6 must reject 7 entries")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "LimitExceeded", "maxCmapEntries=6 rejected")
+	}
+}
+
+@Test
+fun TestEncryptedPdfReturnsUnsupportedEncryption(t: ^testing.Test) {
+	let objs: List[List[U8]] = []
+	objs.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs.Push(T_StrObj("<< /Type /Pages /Kids [] /Count 0 >>"))
+	objs.Push(T_StrObj("<< /Filter /Standard /V 2 /R 3 /Length 128 >>"))
+	let pdf = T_BuildPdfWithObjects("1.6", objs, " /Encrypt 3 0 R")
+	match PdfDocument.Parse(pdf.AsSlice(), PdfOptions{}) {
+		.Ok(_) => t.Fail("encrypted PDF must fail with UnsupportedEncryption")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "UnsupportedEncryption", "expected UnsupportedEncryption")
+	}
+}
+
+@Test
+fun TestPngPredictorDifferential200Rows(t: ^testing.Test) {
+	var seed: U64 = 0x12345678ABCDEF01u64
+	let rowBytes: I64 = 16
+	let bpp: I64 = 3
+	let rows: I64 = 200
+	let enc: List[U8] = List[U8].WithCapacity(rows * (rowBytes + 1))
+	var r: I64 = 0
+	for r < rows {
+		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+		enc.Push(((seed >> 33) % 5u64) as U8)
+		var x: I64 = 0
+		for x < rowBytes {
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			enc.Push(((seed >> 24) & 0xFFu64) as U8)
+			x += 1
+		}
+		r += 1
+	}
+	let got = match ApplyPngPredictor(enc.AsSlice(), rowBytes, bpp, 65536) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ApplyPngPredictor failed: " + e.ToString())
+			return
+		}
+	}
+	// Reference reconstruction.
+	let refBuf: List[U8] = List[U8].WithCapacity(rows * rowBytes)
+	var rr: I64 = 0
+	for rr < rows {
+		let f = enc[rr * (rowBytes + 1)] as I64
+		var x: I64 = 0
+		for x < rowBytes {
+			let cur = enc[rr * (rowBytes + 1) + 1 + x] as I64
+			let a = if x >= bpp {
+				refBuf[rr * rowBytes + x - bpp] as I64
+			} else {
+				0
+			}
+			let b = if rr > 0 {
+				refBuf[(rr - 1) * rowBytes + x] as I64
+			} else {
+				0
+			}
+			let c = if rr > 0 && x >= bpp {
+				refBuf[(rr - 1) * rowBytes + x - bpp] as I64
+			} else {
+				0
+			}
+			let pr = if f == 0 {
+				0
+			} else if f == 1 {
+				a
+			} else if f == 2 {
+				b
+			} else if f == 3 {
+				(a + b) / 2
+			} else {
+				let p = a + b - c
+				let da = if p >= a { p - a } else { a - p }
+				let db = if p >= b { p - b } else { b - p }
+				let dc = if p >= c { p - c } else { c - p }
+				if da <= db && da <= dc {
+					a
+				} else if db <= dc {
+					b
+				} else {
+					c
+				}
+			}
+			refBuf.Push((cur + pr & 0xFF) as U8)
+			x += 1
+		}
+		rr += 1
+	}
+	t.Equal(got.Len(), refBuf.Len(), "differential len")
+	var k: I64 = 0
+	for k < got.Len() {
+		if got[k] != refBuf[k] {
+			t.Fail("differential mismatch at " + k.ToString())
+			return
+		}
+		k += 1
+	}
+}

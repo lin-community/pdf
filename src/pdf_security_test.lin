@@ -1,0 +1,273 @@
+//! Layer 2 adversarial matrix, budget clamps, Layer 3 stress, and `--race` concurrency tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import std.testing
+
+fun S_BuildMultiPagePdf(pageCount: I64) -> List[U8] {
+	let objs: List[List[U8]] = []
+	let kidsSb = StringBuilder.New()
+	kidsSb.Append("[")
+	var p: I64 = 0
+	for p < pageCount {
+		if p > 0 {
+			kidsSb.Append(" ")
+		}
+		kidsSb.Append((4 + p * 2).ToString() + " 0 R")
+		p += 1
+	}
+	kidsSb.Append("]")
+	// 1: Catalog, 2: Pages, 3: Font
+	objs.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs.Push(T_StrObj("<< /Type /Pages /Kids " + kidsSb.Build() + " /Count " + pageCount.ToString() + " /MediaBox [0 0 612 792] >>"))
+	objs.Push(T_StrObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"))
+	var pi: I64 = 0
+	for pi < pageCount {
+		let pageObjNum = 4 + pi * 2
+		let contentObjNum = pageObjNum + 1
+		objs.Push(T_StrObj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents " +
+			contentObjNum.ToString() + " 0 R >>"))
+		let cStr = "BT /F1 11 Tf 48 740 Td (Stress Page " + (pi + 1).ToString() + " / " +
+			pageCount.ToString() + ") Tj ET"
+		let cComp = gzip.ZlibCompress(T_StrObj(cStr))
+		objs.Push(T_StreamObj("/Filter /FlateDecode", cComp.AsSlice()))
+		pi += 1
+	}
+	T_BuildPdfWithObjects("1.4", objs, "")
+}
+
+// Place --race concurrent test first (C19).
+@Test
+fun TestConcurrentSharedDocumentReadsRaceSafe(t: ^testing.Test) {
+	let pdfBytes = S_BuildMultiPagePdf(12)
+	let doc = match PdfDocument.Parse(pdfBytes.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 6 {
+		let workerId = w
+		let handle = spawn {
+			var totalSpans: I64 = 0
+			var iter: I64 = 0
+			for iter < 40 {
+				let pgIdx = (workerId + iter) % 12
+				match doc.ExtractText(pgIdx) {
+					.Ok(spans) => {
+						totalSpans += spans.Len()
+					}
+					.Err(_) => {}
+				}
+				_ = doc.Metadata()
+				_ = doc.Outlines()
+				_ = doc.FormFields()
+				iter += 1
+			}
+			totalSpans
+		}
+		tasks.Push(handle)
+		w += 1
+	}
+	var sum: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		sum += tasks[ti].Join()
+		ti += 1
+	}
+	t.Equal(sum, 6 * 40, "all concurrent reads must return 1 span per page")
+}
+
+fun S_BuildNestedArray(depth: I64) -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < depth {
+		sb.Append("[")
+		i += 1
+	}
+	sb.Append("1")
+	var j: I64 = 0
+	for j < depth {
+		sb.Append("]")
+		j += 1
+	}
+	T_StrObj(sb.Build())
+}
+
+@Test
+fun TestNestDepthLimitExactBoundary(t: ^testing.Test) {
+	var lim = PdfLimits.Default()
+	lim.maxNestDepth = 64
+
+	// depth 64 succeeds
+	let okData = S_BuildNestedArray(64)
+	var curOk = PdfCursor.New(okData.Len(), 0)
+	var arenaOk = PdfArena.New(1000)
+	match ParsePdfObject(okData.AsSlice(), var curOk, var arenaOk, lim, 0) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("depth 64 must pass: " + e.ToString())
+	}
+
+	// depth 65 rejected
+	let badData = S_BuildNestedArray(65)
+	var curBad = PdfCursor.New(badData.Len(), 0)
+	var arenaBad = PdfArena.New(1000)
+	match ParsePdfObject(badData.AsSlice(), var curBad, var arenaBad, lim, 0) {
+		.Ok(_) => t.Fail("depth 65 must fail with LimitExceeded")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "LimitExceeded", "depth 65 rejected")
+	}
+}
+
+@Test
+fun TestFlateBombStreamLimitExactBoundary(t: ^testing.Test) {
+	let payload: List[U8] = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		payload.Push(b'A')
+		i += 1
+	}
+	let comp = gzip.ZlibCompress(payload)
+
+	let objs: List[List[U8]] = []
+	objs.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs.Push(T_StrObj("<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>"))
+	objs.Push(T_StrObj("<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"))
+	objs.Push(T_StreamObj("/Filter /FlateDecode", comp.AsSlice()))
+	let pdf = T_BuildPdfWithObjects("1.4", objs, "")
+
+	var limExact = PdfLimits.Default()
+	limExact.maxStreamBytes = 1024
+	limExact.maxTotalDecodedBytes = 1024
+	match PdfDocument.Parse(pdf.AsSlice(), PdfOptions{ limits: limExact }) {
+		.Ok(d) => {
+			match d.ExtractText(0) {
+				.Ok(_) => {}
+				.Err(e) => t.Fail("exact 1024 budget must pass: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("parse with 1024 budget failed: " + e.ToString())
+	}
+
+	var limShort = PdfLimits.Default()
+	limShort.maxStreamBytes = 1023
+	limShort.maxTotalDecodedBytes = 1023
+	match PdfDocument.Parse(pdf.AsSlice(), PdfOptions{ limits: limShort }) {
+		.Ok(d) => {
+			match d.ExtractText(0) {
+				.Ok(_) => t.Fail("1023 budget must reject 1024-byte inflated stream")
+				.Err(e) => t.Equal(T_ErrName(e.kind), "LimitExceeded", "bomb intercepted")
+			}
+		}
+		.Err(e) => t.Fail("parse with 1023 budget failed unexpectedly: " + e.ToString())
+	}
+}
+
+@Test
+fun TestCyclicPrevKidsAndFormXObject(t: ^testing.Test) {
+	// 1. Self-referential /Prev xref loop
+	let objs1: List[List[U8]] = []
+	objs1.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs1.Push(T_StrObj("<< /Type /Pages /Kids [] /Count 0 >>"))
+	let base1 = T_BuildPdfWithObjects("1.4", objs1, "")
+	let selfOff = match FindStartXref(base1.AsSlice()) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("FindStartXref failed: " + e.ToString())
+			return
+		}
+	}
+	let loopPdf = T_BuildPdfWithObjects("1.4", objs1, " /Prev " + selfOff.ToString())
+	match PdfDocument.Parse(loopPdf.AsSlice(), PdfOptions{}) {
+		.Ok(_) => t.Fail("self-loop /Prev must fail")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "CyclicReference", "/Prev cycle caught")
+	}
+
+	// 2. Cyclic /Kids page tree
+	let objs2: List[List[U8]] = []
+	objs2.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs2.Push(T_StrObj("<< /Type /Pages /Kids [2 0 R] /Count 1 >>"))
+	let kidsLoop = T_BuildPdfWithObjects("1.4", objs2, "")
+	match PdfDocument.Parse(kidsLoop.AsSlice(), PdfOptions{}) {
+		.Ok(_) => t.Fail("cyclic /Kids must fail")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "CyclicReference", "/Kids cycle caught")
+	}
+
+	// 3. Cyclic Form XObject /Do self-call
+	let objs3: List[List[U8]] = []
+	objs3.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs3.Push(T_StrObj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+	objs3.Push(T_StrObj("<< /Type /Page /Parent 2 0 R /Resources << /XObject << /FX 4 0 R >> >> /Contents 5 0 R >>"))
+	objs3.Push(T_StreamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"/FX Do"))
+	objs3.Push(T_StreamObj("", b"/FX Do"))
+	let doLoop = T_BuildPdfWithObjects("1.4", objs3, "")
+	match PdfDocument.Parse(doLoop.AsSlice(), PdfOptions{}) {
+		.Ok(d) => {
+			match d.ExtractText(0) {
+				.Ok(_) => t.Fail("cyclic Form XObject must fail")
+				.Err(e) => t.Equal(T_ErrName(e.kind), "CyclicReference", "Form XObject cycle caught")
+			}
+		}
+		.Err(e) => t.Fail("Parse should succeed before ExtractText catches /Do cycle: " + e.ToString())
+	}
+}
+
+@Test
+fun TestObjStmBoundsAndTruncatedInputs(t: ^testing.Test) {
+	// Malicious /N = 9999999 in ObjStm
+	let objs: List[List[U8]] = []
+	objs.Push(T_StrObj("<< /Type /Catalog /Pages 2 0 R >>"))
+	objs.Push(T_StrObj("<< /Type /Pages /Kids [] /Count 0 >>"))
+	objs.Push(T_StreamObj("/Type /ObjStm /N 9999999 /First 0", b""))
+	let badObjStm = T_BuildPdfWithObjects("1.5", objs, "")
+	match PdfDocument.Parse(badObjStm.AsSlice(), PdfOptions{}) {
+		.Ok(_) => t.Fail("oversized ObjStm /N must fail")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "LimitExceeded", "ObjStm /N limit caught")
+	}
+
+	// Truncated header / negative startxref
+	match PdfDocument.Parse(b"%PDF-1.4\ntrunc", PdfOptions{}) {
+		.Ok(_) => t.Fail("truncated PDF must fail")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "CorruptXref", "missing startxref")
+	}
+	match PdfDocument.Parse(b"%PDF-1.4\nstartxref\n-5\n%%EOF\n", PdfOptions{}) {
+		.Ok(_) => t.Fail("negative startxref must fail")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "CorruptXref", "negative startxref rejected")
+	}
+	match PdfDocument.Parse(b"%PDF-3.0\nstartxref\n0\n%%EOF\n", PdfOptions{}) {
+		.Ok(_) => t.Fail("unsupported version must fail")
+		.Err(e) => t.Equal(T_ErrName(e.kind), "UnsupportedVersion", "PDF 3.0 rejected")
+	}
+}
+
+@Test
+fun TestStressParseAndExtract50Pages(t: ^testing.Test) {
+	let pdf = S_BuildMultiPagePdf(50)
+	let doc = match PdfDocument.Parse(pdf.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("50-page parse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(doc.PageCount(), 50, "50 pages")
+	var totalSpans: I64 = 0
+	var i: I64 = 0
+	for i < 50 {
+		match doc.ExtractText(i) {
+			.Ok(s) => {
+				totalSpans += s.Len()
+				t.Assert(s[0].text.Contains("Stress Page " + (i + 1).ToString()), "page text matches index")
+			}
+			.Err(e) => {
+				t.Fail("ExtractText failed on page " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	t.Equal(totalSpans, 50, "total extracted spans across 50 pages")
+}

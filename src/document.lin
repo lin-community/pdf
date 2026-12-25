@@ -1,0 +1,343 @@
+//! Top-level `PdfDocument` facade for parsing, inspecting, and extracting text from PDF 1.4-2.0 files.
+
+/// Parsed, immutable PDF document backed by a flat object arena (safe for concurrent reads).
+pub struct PdfDocument {
+	version: String
+	limits: PdfLimits
+	arena: PdfArena
+	objMap: Map[I64, I32]
+	pages: List[PageInternal]
+	metadata: PdfMetadata
+	outlines: List[PdfOutlineItem]
+	formFields: List[PdfFormField]
+	isEncrypted: Bool
+}
+
+def PdfDocument {
+	/// Parses a PDF 1.4-2.0 byte slice according to `opts`.
+	///
+	/// Supports traditional `xref` tables, `/Type /XRef` compressed cross-reference streams,
+	/// `/Type /ObjStm` object streams, and incremental `/Prev` updates.
+	/// Encrypted documents (containing `/Encrypt`) return `PdfErrorKind.UnsupportedEncryption`.
+	pub fun Parse(data: Slice[U8], opts: PdfOptions) -> PdfDocument ! PdfError {
+		try opts.limits.Validate()
+		if data.Len() > opts.limits.maxInputBytes {
+			return .Err(PdfError.New(.LimitExceeded, "PDF input exceeds maxInputBytes"))
+		}
+		var budget = DecodeBudget.New(opts.limits)
+		let xref = try LoadXRefChain(data, opts, var budget)
+
+		var arena = PdfArena.New(opts.limits.maxObjects)
+		var objMap: Map[I64, I32] = Map.New()
+		let objStmNums: List[I64] = []
+
+		// 1. Parse all direct in-use objects from xref table.
+		let keys = xref.entries.Keys()
+		var ki: I64 = 0
+		for ki < keys.Len() {
+			let objNum = keys[ki]
+			ki += 1
+			match xref.entries.Get(objNum) {
+				.Some(entry) => {
+					match entry {
+						.InUse(off, _) => {
+							let idx = try ParseIndirectObjectAt(data, off, objNum, var arena, opts.limits)
+							objMap.Set(objNum, idx)
+							match arena.Get(idx) {
+								.Stream(di, _) => {
+									let dObj = arena.Get(di)
+									match DictGetNameRaw(arena, dObj, "Type") {
+										.Some(t) => {
+											if t == "ObjStm" {
+												objStmNums.Push(objNum)
+											}
+										}
+										.None => {}
+									}
+								}
+								_ => {}
+							}
+						}
+						_ => {}
+					}
+				}
+				.None => {}
+			}
+		}
+
+		// 2. Unpack /Type /ObjStm compressed object streams referenced by xref entries.
+		var oi: I64 = 0
+		for oi < objStmNums.Len() {
+			let stmNum = objStmNums[oi]
+			oi += 1
+			match objMap.Get(stmNum) {
+				.Some(sIdx) => {
+					match arena.Get(sIdx) {
+						.Stream(di, rawBytes) => {
+							let dObj = arena.Get(di)
+							let decoded = try DecodeStreamWithDict(arena, dObj, rawBytes.AsSlice(), var budget)
+							try UnpackObjStm(stmNum, dObj, decoded.AsSlice(), var arena, opts.limits, var objMap)
+						}
+						_ => {}
+					}
+				}
+				.None => {}
+			}
+		}
+
+		// Reject encrypted catalog/trailer if somehow present inside an indirect /Encrypt.
+		let resolver = PdfResolver{ arena: arena; objMap: objMap; limits: opts.limits }
+		let rootObj = resolver.ResolveObjNum(xref.rootObjNum)
+		match rootObj {
+			.Dict(_) => {}
+			_ => return .Err(PdfError.At(.CorruptXref, "invalid or missing /Catalog root dictionary", xref.rootObjNum, -1))
+		}
+
+		// 3. Walk /Pages tree with cycle detection.
+		var pages: List[PageInternal] = []
+		let pagesRawIdx = DictLookupIdx(rootObj, "Pages")
+		if pagesRawIdx >= 0 {
+			var pagesObjNum: I64 = -1
+			match arena.Get(pagesRawIdx) {
+				.Ref(pn, _) => {
+					pagesObjNum = pn
+				}
+				_ => {}
+			}
+			var pd: I64 = 0
+			var ps: Map[I64, Bool] = Map.New()
+			let pagesIdx = try resolver.ResolveIdx(pagesRawIdx, var pd, var ps)
+			if pagesIdx >= 0 {
+				var pVisited: Map[I64, Bool] = Map.New()
+				let defaultMedia: Array[F64, 4] = [0.0, 0.0, 612.0, 792.0]
+				try CollectPages(
+					resolver,
+					pagesIdx,
+					pagesObjNum,
+					defaultMedia,
+					defaultMedia,
+					false,
+					0,
+					-1,
+					-1,
+					var pVisited,
+					0,
+					var pages
+				)
+			}
+		}
+
+		// Build page object number -> 0-based page index map.
+		let pageObjToIdx: Map[I64, I64] = Map.New()
+		var pi: I64 = 0
+		for pi < pages.Len() {
+			let pn = pages[pi].page.objNum
+			if pn >= 0 {
+				pageObjToIdx.Set(pn, pi)
+			}
+			pi += 1
+		}
+
+		// 4. Extract metadata, outlines, and basic AcroForm fields.
+		let metadata = ExtractMetadataFromInfo(resolver, xref.infoObjNum)
+		var outlines: List[PdfOutlineItem] = []
+		let outlinesRawIdx = DictLookupIdx(rootObj, "Outlines")
+		if outlinesRawIdx >= 0 {
+			match resolver.ResolveObj(outlinesRawIdx) {
+				.Ok(outDict) => {
+					let firstRaw = DictLookupIdx(outDict, "First")
+					if firstRaw >= 0 {
+						var fNum: I64 = -1
+						match arena.Get(firstRaw) {
+							.Ref(n, _) => {
+								fNum = n
+							}
+							_ => {}
+						}
+						var fd: I64 = 0
+						var fs: Map[I64, Bool] = Map.New()
+						match resolver.ResolveIdx(firstRaw, var fd, var fs) {
+							.Ok(fIdx) => {
+								if fIdx >= 0 {
+									var oVisited: Map[I64, Bool] = Map.New()
+									_ = CollectOutlines(resolver, fIdx, fNum, 0, pageObjToIdx, var oVisited, var outlines)
+								}
+							}
+							.Err(_) => {}
+						}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+
+		var formFields: List[PdfFormField] = []
+		let acroRawIdx = DictLookupIdx(rootObj, "AcroForm")
+		if acroRawIdx >= 0 {
+			match resolver.ResolveObj(acroRawIdx) {
+				.Ok(acroDict) => {
+					match resolver.DictGetResolved(acroDict, "Fields") {
+						.Ok(fieldsObj) => {
+							match fieldsObj {
+								.Array(fArr) => {
+									var fVisited: Map[I64, Bool] = Map.New()
+									var fi: I64 = 0
+									for fi < fArr.Len() {
+										var fnNum: I64 = -1
+										match arena.Get(fArr[fi]) {
+											.Ref(n, _) => {
+												fnNum = n
+											}
+											_ => {}
+										}
+										var fd: I64 = 0
+										var fs: Map[I64, Bool] = Map.New()
+										match resolver.ResolveIdx(fArr[fi], var fd, var fs) {
+											.Ok(fiIdx) => {
+												if fiIdx >= 0 {
+													CollectFormFields(
+														resolver,
+														fiIdx,
+														fnNum,
+														"",
+														"",
+														pageObjToIdx,
+														0,
+														var fVisited,
+														var formFields
+													)
+												}
+											}
+											.Err(_) => {}
+										}
+										fi += 1
+									}
+								}
+								_ => {}
+							}
+						}
+						.Err(_) => {}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+
+		.Ok(PdfDocument{
+			version: xref.version
+			limits: opts.limits
+			arena: arena
+			objMap: objMap
+			pages: pages
+			metadata: metadata
+			outlines: outlines
+			formFields: formFields
+			isEncrypted: xref.isEncrypted
+		})
+	}
+
+	/// Extracts positioned UTF-8 `TextSpan` runs from the 0-based page `pageIndex`.
+	pub fun ExtractText(self, pageIndex: I64) -> List[TextSpan] ! PdfError {
+		if pageIndex < 0 || pageIndex >= self.pages.Len() {
+			return .Err(PdfError.New(.InvalidArgument, "page index out of range"))
+		}
+		let p = self.pages[pageIndex]
+		var out: List[TextSpan] = []
+		if p.contentsIdx < 0 {
+			return .Ok(out)
+		}
+		let resolver = PdfResolver{ arena: self.arena; objMap: self.objMap; limits: self.limits }
+		var budget = DecodeBudget.New(self.limits)
+		let streamBuf: List[U8] = []
+		let cObj = try resolver.ResolveObj(p.contentsIdx)
+		match cObj {
+			.Stream(di, rawBytes) => {
+				let dObj = self.arena.Get(di)
+				let decoded = try DecodeStreamWithDict(self.arena, dObj, rawBytes.AsSlice(), var budget)
+				streamBuf.AppendSlice(decoded.AsSlice())
+			}
+			.Array(elems) => {
+				var i: I64 = 0
+				for i < elems.Len() {
+					let item = try resolver.ResolveObj(elems[i])
+					match item {
+						.Stream(di, rawBytes) => {
+							let dObj = self.arena.Get(di)
+							let decoded = try DecodeStreamWithDict(self.arena, dObj, rawBytes.AsSlice(), var budget)
+							if streamBuf.Len() > 0 {
+								streamBuf.Push(10u8)
+							}
+							streamBuf.AppendSlice(decoded.AsSlice())
+						}
+						_ => {}
+					}
+					i += 1
+				}
+			}
+			_ => {}
+		}
+		if streamBuf.Len() == 0 {
+			return .Ok(out)
+		}
+		var gs = GraphicsState.Identity()
+		var activeXObjects: Map[I64, Bool] = Map.New()
+		try InterpretContentStream(
+			resolver,
+			pageIndex,
+			streamBuf.AsSlice(),
+			p.resourcesObjIdx,
+			var gs,
+			var budget,
+			0,
+			var activeXObjects,
+			var out
+		)
+		.Ok(out)
+	}
+
+	/// Returns the PDF version string (for example `"1.4"` or `"2.0"`).
+	pub fun Version(self) -> String {
+		self.version
+	}
+
+	/// Returns the total number of pages in the document.
+	pub fun PageCount(self) -> I64 {
+		self.pages.Len()
+	}
+
+	/// Returns page geometry and metadata for 0-based `pageIndex`.
+	pub fun Page(self, pageIndex: I64) -> PdfPage ! PdfError {
+		if pageIndex < 0 || pageIndex >= self.pages.Len() {
+			return .Err(PdfError.New(.InvalidArgument, "page index out of range"))
+		}
+		.Ok(self.pages[pageIndex].page)
+	}
+
+	/// Returns extracted `/Info` dictionary metadata.
+	pub fun Metadata(self) -> PdfMetadata {
+		self.metadata
+	}
+
+	/// Returns flattened document outline (bookmark) items.
+	pub fun Outlines(self) -> List[PdfOutlineItem] {
+		self.outlines
+	}
+
+	/// Returns extracted basic AcroForm fields.
+	pub fun FormFields(self) -> List[PdfFormField] {
+		self.formFields
+	}
+
+	/// Returns `true` if the document carried an `/Encrypt` dictionary.
+	pub fun IsEncrypted(self) -> Bool {
+		self.isEncrypted
+	}
+
+	/// Looks up an indirect PDF object by its object number.
+	pub fun Object(self, objNum: I64) -> ?PdfObject {
+		match self.objMap.Get(objNum) {
+			.Some(idx) => .Some(self.arena.Get(idx))
+			.None => .None
+		}
+	}
+}

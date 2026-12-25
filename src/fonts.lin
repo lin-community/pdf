@@ -1,0 +1,221 @@
+//! PDF font dictionary parsing, encoding dispatch, and width measurement.
+
+import font
+
+struct FontInfo {
+	baseFont: String
+	isType0: Bool
+	isMacRoman: Bool
+	hasToUnicode: Bool
+	cmap: ToUnicodeCMap
+	firstChar: I64
+	widths: List[F64]
+	cidWidths: Map[I64, F64]
+	defaultWidth: F64
+}
+
+def FontInfo {
+	fun Empty(name: String) -> FontInfo {
+		FontInfo{
+			baseFont: name
+			isType0: false
+			isMacRoman: false
+			hasToUnicode: false
+			cmap: ToUnicodeCMap{ entries: Map.New(); codeMinLen: 1; codeMaxLen: 2 }
+			firstChar: 0
+			widths: []
+			cidWidths: Map.New()
+			defaultWidth: 500.0
+		}
+	}
+
+	fun DecodeBytes(self, raw: Slice[U8]) -> String {
+		if self.hasToUnicode {
+			return DecodeBytesWithCMap(self.cmap, raw)
+		}
+		if self.isMacRoman {
+			return DecodeMacRomanBytes(raw)
+		}
+		DecodeWinAnsiBytes(raw)
+	}
+
+	fun MeasureWidth(self, raw: Slice[U8], fontSize: F64, charSpace: F64, wordSpace: F64, horizScale: F64) -> F64 {
+		let scale = horizScale / 100.0
+		var total: F64 = 0.0
+		if self.isType0 {
+			var i: I64 = 0
+			let n = raw.Len()
+			for i + 1 < n {
+				let cid = ((raw[i] as I64) << 8) | (raw[i + 1] as I64)
+				let w = match self.cidWidths.Get(cid) {
+					.Some(cw) => cw
+					.None => self.defaultWidth
+				}
+				total += (w / 1000.0 * fontSize + charSpace) * scale
+				i += 2
+			}
+			return total
+		}
+		var i: I64 = 0
+		for i < raw.Len() {
+			let b = raw[i] as I64
+			let idx = b - self.firstChar
+			let w = if idx >= 0 && idx < self.widths.Len() {
+				self.widths[idx]
+			} else if b == 32 {
+				278.0
+			} else {
+				self.defaultWidth
+			}
+			var adv = w / 1000.0 * fontSize + charSpace
+			if b == 32 {
+				adv += wordSpace
+			}
+			total += adv * scale
+			i += 1
+		}
+		total
+	}
+}
+
+fun LoadFontInfo(resolver: PdfResolver, fontDict: PdfObject, var budget: DecodeBudget) -> FontInfo ! PdfError {
+	let baseFont = try resolver.DictGetName(fontDict, "BaseFont")
+	let subtype = try resolver.DictGetName(fontDict, "Subtype")
+	var info = FontInfo.Empty(baseFont)
+	if subtype == "Type0" {
+		info.isType0 = true
+		info.defaultWidth = 1000.0
+	}
+	let encObj = try resolver.DictGetResolved(fontDict, "Encoding")
+	match encObj {
+		.Name(en) => {
+			if en == "MacRomanEncoding" {
+				info.isMacRoman = true
+			}
+		}
+		.Dict(_) => {
+			let baseEnc = try resolver.DictGetName(encObj, "BaseEncoding")
+			if baseEnc == "MacRomanEncoding" {
+				info.isMacRoman = true
+			}
+		}
+		_ => {}
+	}
+	// /ToUnicode CMap stream
+	let tuObj = try resolver.DictGetResolved(fontDict, "ToUnicode")
+	match tuObj {
+		.Stream(di, rawBytes) => {
+			let tuDict = resolver.arena.Get(di)
+			let decoded = try DecodeStreamWithDict(resolver.arena, tuDict, rawBytes.AsSlice(), var budget)
+			let cmap = try ParseToUnicodeCMap(decoded.AsSlice(), resolver.limits.maxCmapEntries)
+			info.cmap = cmap
+			info.hasToUnicode = true
+		}
+		_ => {}
+	}
+	// Widths for simple fonts
+	if !info.isType0 {
+		match try resolver.DictGetResolved(fontDict, "FirstChar") {
+			.Int(fc) => {
+				info.firstChar = fc
+			}
+			_ => {}
+		}
+		match try resolver.DictGetResolved(fontDict, "Widths") {
+			.Array(elems) => {
+				var i: I64 = 0
+				for i < elems.Len() {
+					let wObj = try resolver.ResolveObj(elems[i])
+					info.widths.Push(OptF64Or(PdfNumberAsF64(wObj), 500.0))
+					i += 1
+				}
+			}
+			_ => {}
+		}
+	} else {
+		// /DescendantFonts -> /W and /DW
+		match try resolver.DictGetResolved(fontDict, "DescendantFonts") {
+			.Array(desc) => {
+				if desc.Len() > 0 {
+					let cidFont = try resolver.ResolveObj(desc[0])
+					match try resolver.DictGetResolved(cidFont, "DW") {
+						.Int(dw) => {
+							info.defaultWidth = dw as F64
+						}
+						.Real(dwf) => {
+							info.defaultWidth = dwf
+						}
+						_ => {}
+					}
+					match try resolver.DictGetResolved(cidFont, "W") {
+						.Array(wArr) => {
+							var wi: I64 = 0
+							for wi + 1 < wArr.Len() {
+								let startObj = try resolver.ResolveObj(wArr[wi])
+								let startCid = OptI64Or(PdfNumberAsI64(startObj), -1)
+								let nextObj = try resolver.ResolveObj(wArr[wi + 1])
+								match nextObj {
+									.Array(sub) => {
+										var si: I64 = 0
+										for si < sub.Len() {
+											let valObj = try resolver.ResolveObj(sub[si])
+											let wv = OptF64Or(PdfNumberAsF64(valObj), info.defaultWidth)
+											if startCid >= 0 {
+												info.cidWidths.Set(startCid + si, wv)
+											}
+											si += 1
+										}
+										wi += 2
+									}
+									_ => {
+										if wi + 2 < wArr.Len() {
+											let endCid = OptI64Or(PdfNumberAsI64(nextObj), -1)
+											let wvObj = try resolver.ResolveObj(wArr[wi + 2])
+											let wv = OptF64Or(PdfNumberAsF64(wvObj), info.defaultWidth)
+											if startCid >= 0 && endCid >= startCid && endCid - startCid <= 65536 {
+												var c = startCid
+												for c <= endCid {
+													info.cidWidths.Set(c, wv)
+													c += 1
+												}
+											}
+											wi += 3
+										} else {
+											break
+										}
+									}
+								}
+							}
+						}
+						_ => {}
+					}
+					// Optional fallback check using font crate for embedded FontFile2 metrics if /W is empty.
+					if info.cidWidths.Len() == 0 {
+						let fd = try resolver.DictGetResolved(cidFont, "FontDescriptor")
+						match try resolver.DictGetResolved(fd, "FontFile2") {
+							.Stream(fi, fRaw) => {
+								let ffDict = resolver.arena.Get(fi)
+								match DecodeStreamWithDict(resolver.arena, ffDict, fRaw.AsSlice(), var budget) {
+									.Ok(ttfBytes) => {
+										match font.Font.Parse(ttfBytes, font.FontOptions{}) {
+											.Ok(pf) => {
+												if pf.UnitsPerEm() > 0 {
+													info.defaultWidth = 1000.0
+												}
+											}
+											.Err(_) => {}
+										}
+									}
+									.Err(_) => {}
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	.Ok(info)
+}

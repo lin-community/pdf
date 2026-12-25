@@ -1,0 +1,504 @@
+//! PDF object resolution, page tree traversal, metadata, outlines, and AcroForm extraction.
+
+struct PdfResolver {
+	arena: PdfArena
+	objMap: Map[I64, I32]
+	limits: PdfLimits
+}
+
+def PdfResolver {
+	fun ResolveIdx(self, idx: I32, var depth: I64, var seen: Map[I64, Bool]) -> I32 ! PdfError {
+		var curIdx = idx
+		for true {
+			match self.arena.Get(curIdx) {
+				.Ref(objNum, _) => {
+					depth += 1
+					if depth > self.limits.maxRefFollowDepth {
+						return .Err(PdfError.At(.LimitExceeded, "indirect reference depth exceeds maxRefFollowDepth", objNum, -1))
+					}
+					match seen.Get(objNum) {
+						.Some(_) => return .Err(PdfError.At(.CyclicReference, "cyclic indirect reference detected", objNum, -1))
+						.None => {}
+					}
+					seen.Set(objNum, true)
+					match self.objMap.Get(objNum) {
+						.Some(nextIdx) => {
+							curIdx = nextIdx
+						}
+						.None => return .Ok(-1)
+					}
+				}
+				_ => return .Ok(curIdx)
+			}
+		}
+		.Ok(-1)
+	}
+
+	fun ResolveObj(self, idx: I32) -> PdfObject ! PdfError {
+		var depth: I64 = 0
+		var seen: Map[I64, Bool] = Map.New()
+		let rIdx = try self.ResolveIdx(idx, var depth, var seen)
+		if rIdx < 0 {
+			return .Ok(.Null)
+		}
+		.Ok(self.arena.Get(rIdx))
+	}
+
+	fun ResolveObjNum(self, objNum: I64) -> PdfObject {
+		match self.objMap.Get(objNum) {
+			.Some(idx) => self.arena.Get(idx)
+			.None => .Null
+		}
+	}
+
+	fun DictGetResolved(self, dictObj: PdfObject, key: String) -> PdfObject ! PdfError {
+		let idx = DictLookupIdx(dictObj, key)
+		if idx < 0 {
+			return .Ok(.Null)
+		}
+		self.ResolveObj(idx)
+	}
+
+	fun DictGetResolvedIdx(self, dictObj: PdfObject, key: String) -> I32 ! PdfError {
+		let idx = DictLookupIdx(dictObj, key)
+		if idx < 0 {
+			return .Ok(-1)
+		}
+		var depth: I64 = 0
+		var seen: Map[I64, Bool] = Map.New()
+		self.ResolveIdx(idx, var depth, var seen)
+	}
+
+	fun DictGetString(self, dictObj: PdfObject, key: String) -> String ! PdfError {
+		let obj = try self.DictGetResolved(dictObj, key)
+		match obj {
+			.Str(bytes) => .Ok(DecodePdfTextString(bytes.AsSlice()))
+			.Name(s) => .Ok(s)
+			_ => .Ok("")
+		}
+	}
+
+	fun DictGetName(self, dictObj: PdfObject, key: String) -> String ! PdfError {
+		let obj = try self.DictGetResolved(dictObj, key)
+		match obj {
+			.Name(s) => .Ok(s)
+			_ => .Ok("")
+		}
+	}
+
+	fun DictGetBox(self, dictObj: PdfObject, key: String) -> ?Array[F64, 4] ! PdfError {
+		let obj = try self.DictGetResolved(dictObj, key)
+		match obj {
+			.Array(elems) => {
+				if elems.Len() != 4 {
+					return .Ok(.None)
+				}
+				var rect: Array[F64, 4] = [0.0, 0.0, 0.0, 0.0]
+				var i: I64 = 0
+				for i < 4 {
+					let item = try self.ResolveObj(elems[i])
+					match PdfNumberAsF64(item) {
+						.Some(v) => {
+							rect[i] = v
+						}
+						.None => return .Ok(.None)
+					}
+					i += 1
+				}
+				.Ok(.Some(rect))
+			}
+			_ => .Ok(.None)
+		}
+	}
+}
+
+fun CollectPages(
+	resolver: PdfResolver,
+	nodeIdx: I32,
+	nodeObjNum: I64,
+	inheritedMedia: Array[F64, 4],
+	inheritedCrop: Array[F64, 4],
+	hasCrop: Bool,
+	inheritedRot: I32,
+	inheritedResIdx: I32,
+	inheritedResNum: I64,
+	var visited: Map[I64, Bool],
+	depth: I64,
+	var out: List[PageInternal]
+) -> Unit ! PdfError {
+	if depth > resolver.limits.maxRefFollowDepth {
+		return .Err(PdfError.At(.LimitExceeded, "page tree depth exceeds limit", nodeObjNum, -1))
+	}
+	if nodeObjNum >= 0 {
+		match visited.Get(nodeObjNum) {
+			.Some(_) => return .Err(PdfError.At(.CyclicReference, "cyclic /Pages tree node detected", nodeObjNum, -1))
+			.None => {}
+		}
+		visited.Set(nodeObjNum, true)
+	}
+	let nodeObj = resolver.arena.Get(nodeIdx)
+	let nodeType = try resolver.DictGetName(nodeObj, "Type")
+	var media = inheritedMedia
+	match try resolver.DictGetBox(nodeObj, "MediaBox") {
+		.Some(mb) => {
+			media = mb
+		}
+		.None => {}
+	}
+	var crop = inheritedCrop
+	var cropPresent = hasCrop
+	match try resolver.DictGetBox(nodeObj, "CropBox") {
+		.Some(cb) => {
+			crop = cb
+			cropPresent = true
+		}
+		.None => {}
+	}
+	var rot = inheritedRot
+	match try resolver.DictGetResolved(nodeObj, "Rotate") {
+		.Int(r) => {
+			rot = (r % 360 + 360) as I32 % 360
+		}
+		_ => {}
+	}
+	var resIdx = inheritedResIdx
+	var resNum = inheritedResNum
+	let ownResRaw = DictLookupIdx(nodeObj, "Resources")
+	if ownResRaw >= 0 {
+		match resolver.arena.Get(ownResRaw) {
+			.Ref(rn, _) => {
+				resNum = rn
+			}
+			_ => {}
+		}
+		let resolvedRes = try resolver.DictGetResolvedIdx(nodeObj, "Resources")
+		if resolvedRes >= 0 {
+			resIdx = resolvedRes
+		}
+	}
+
+	if nodeType == "Pages" || DictLookupIdx(nodeObj, "Kids") >= 0 {
+		let kidsObj = try resolver.DictGetResolved(nodeObj, "Kids")
+		match kidsObj {
+			.Array(kids) => {
+				var i: I64 = 0
+				for i < kids.Len() {
+					let kRaw = kids[i]
+					var kNum: I64 = -1
+					match resolver.arena.Get(kRaw) {
+						.Ref(kn, _) => {
+							kNum = kn
+						}
+						_ => {}
+					}
+					var d: I64 = 0
+					var s: Map[I64, Bool] = Map.New()
+					let kIdx = try resolver.ResolveIdx(kRaw, var d, var s)
+					if kIdx >= 0 {
+						try CollectPages(
+							resolver,
+							kIdx,
+							kNum,
+							media,
+							crop,
+							cropPresent,
+							rot,
+							resIdx,
+							resNum,
+							var visited,
+							depth + 1,
+							var out
+						)
+					}
+					i += 1
+				}
+			}
+			_ => {}
+		}
+		return .Ok(.())
+	}
+
+	if out.Len() >= resolver.limits.maxPages {
+		return .Err(PdfError.At(.LimitExceeded, "page count exceeds maxPages", nodeObjNum, -1))
+	}
+	let effCrop = if cropPresent { crop } else { media }
+	let rawW = effCrop[2] - effCrop[0]
+	let rawH = effCrop[3] - effCrop[1]
+	let w = if rawW < 0.0 { -rawW } else { rawW }
+	let h = if rawH < 0.0 { -rawH } else { rawH }
+	let contentsRaw = DictLookupIdx(nodeObj, "Contents")
+	var contentsObjNum: I64 = -1
+	if contentsRaw >= 0 {
+		match resolver.arena.Get(contentsRaw) {
+			.Ref(cn, _) => {
+				contentsObjNum = cn
+			}
+			_ => {}
+		}
+	}
+	let page = PdfPage{
+		index: out.Len()
+		widthPt: w
+		heightPt: h
+		rotationDeg: rot
+		mediaBox: media
+		cropBox: effCrop
+		objNum: nodeObjNum
+	}
+	out.Push(PageInternal{
+		page: page
+		contentsIdx: contentsRaw
+		contentsObjNum: contentsObjNum
+		resourcesObjIdx: resIdx
+		resourcesObjNum: resNum
+	})
+	.Ok(.())
+}
+
+fun ExtractMetadataFromInfo(resolver: PdfResolver, infoObjNum: I64) -> PdfMetadata {
+	if infoObjNum < 0 {
+		return PdfMetadata{}
+	}
+	let infoObj = resolver.ResolveObjNum(infoObjNum)
+	match infoObj {
+		.Dict(_) => {
+			let title = ResStrOr(resolver.DictGetString(infoObj, "Title"), "")
+			let author = ResStrOr(resolver.DictGetString(infoObj, "Author"), "")
+			let subject = ResStrOr(resolver.DictGetString(infoObj, "Subject"), "")
+			let keywords = ResStrOr(resolver.DictGetString(infoObj, "Keywords"), "")
+			let creator = ResStrOr(resolver.DictGetString(infoObj, "Creator"), "")
+			let producer = ResStrOr(resolver.DictGetString(infoObj, "Producer"), "")
+			PdfMetadata{
+				title: title
+				author: author
+				subject: subject
+				keywords: keywords
+				creator: creator
+				producer: producer
+			}
+		}
+		_ => PdfMetadata{}
+	}
+}
+
+fun ResolveDestPageIndex(resolver: PdfResolver, destObj: PdfObject, pageObjToIdx: Map[I64, I64]) -> I64 {
+	match destObj {
+		.Array(elems) => {
+			if elems.Len() > 0 {
+				match resolver.arena.Get(elems[0]) {
+					.Ref(pNum, _) => {
+						return match pageObjToIdx.Get(pNum) {
+							.Some(idx) => idx
+							.None => -1
+						}
+					}
+					_ => {}
+				}
+			}
+			-1
+		}
+		_ => -1
+	}
+}
+
+fun CollectOutlines(
+	resolver: PdfResolver,
+	nodeIdx: I32,
+	nodeObjNum: I64,
+	depth: I32,
+	pageObjToIdx: Map[I64, I64],
+	var visited: Map[I64, Bool],
+	var out: List[PdfOutlineItem]
+) -> List[I32] {
+	let siblings: List[I32] = []
+	if depth as I64 > resolver.limits.maxRefFollowDepth || out.Len() >= 10000 {
+		return siblings
+	}
+	var curIdx = nodeIdx
+	var curObjNum = nodeObjNum
+	for curIdx >= 0 && out.Len() < 10000 {
+		if curObjNum >= 0 {
+			match visited.Get(curObjNum) {
+				.Some(_) => break
+				.None => {}
+			}
+			visited.Set(curObjNum, true)
+		}
+		let obj = resolver.arena.Get(curIdx)
+		let title = ResStrOr(resolver.DictGetString(obj, "Title"), "")
+		var pageIdx: I64 = -1
+		match resolver.DictGetResolved(obj, "Dest") {
+			.Ok(dObj) => {
+				pageIdx = ResolveDestPageIndex(resolver, dObj, pageObjToIdx)
+			}
+			.Err(_) => {}
+		}
+		if pageIdx < 0 {
+			match resolver.DictGetResolved(obj, "A") {
+				.Ok(aObj) => {
+					match resolver.DictGetResolved(aObj, "D") {
+						.Ok(dObj) => {
+							pageIdx = ResolveDestPageIndex(resolver, dObj, pageObjToIdx)
+						}
+						.Err(_) => {}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+		let myIdx = out.Len() as I32
+		out.Push(PdfOutlineItem{
+			title: title
+			pageIndex: pageIdx
+			depth: depth
+			children: []
+		})
+		siblings.Push(myIdx)
+		let firstRaw = DictLookupIdx(obj, "First")
+		if firstRaw >= 0 {
+			var fNum: I64 = -1
+			match resolver.arena.Get(firstRaw) {
+				.Ref(n, _) => {
+					fNum = n
+				}
+				_ => {}
+			}
+			var fd: I64 = 0
+			var fs: Map[I64, Bool] = Map.New()
+			match resolver.ResolveIdx(firstRaw, var fd, var fs) {
+				.Ok(fIdx) => {
+					if fIdx >= 0 {
+						let kids = CollectOutlines(resolver, fIdx, fNum, depth + 1, pageObjToIdx, var visited, var out)
+						out[myIdx as I64].children = kids
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+		let nextRaw = DictLookupIdx(obj, "Next")
+		if nextRaw < 0 {
+			break
+		}
+		var nNum: I64 = -1
+		match resolver.arena.Get(nextRaw) {
+			.Ref(n, _) => {
+				nNum = n
+			}
+			_ => {}
+		}
+		var nd: I64 = 0
+		var ns: Map[I64, Bool] = Map.New()
+		match resolver.ResolveIdx(nextRaw, var nd, var ns) {
+			.Ok(ni) => {
+				curIdx = ni
+				curObjNum = nNum
+			}
+			.Err(_) => break
+		}
+	}
+	siblings
+}
+
+fun CollectFormFields(
+	resolver: PdfResolver,
+	fieldIdx: I32,
+	fieldObjNum: I64,
+	prefix: String,
+	parentType: String,
+	pageObjToIdx: Map[I64, I64],
+	depth: I64,
+	var visited: Map[I64, Bool],
+	var out: List[PdfFormField]
+) {
+	if depth > resolver.limits.maxRefFollowDepth || out.Len() >= 10000 {
+		return
+	}
+	if fieldObjNum >= 0 {
+		match visited.Get(fieldObjNum) {
+			.Some(_) => return
+			.None => {}
+		}
+		visited.Set(fieldObjNum, true)
+	}
+	let obj = resolver.arena.Get(fieldIdx)
+	let partial = ResStrOr(resolver.DictGetString(obj, "T"), "")
+	let fullName = if prefix.Len() > 0 && partial.Len() > 0 {
+		prefix + "." + partial
+	} else if partial.Len() > 0 {
+		partial
+	} else {
+		prefix
+	}
+	let ownFt = ResStrOr(resolver.DictGetName(obj, "FT"), "")
+	let ft = if ownFt.Len() > 0 { ownFt } else { parentType }
+	let kidsIdx = DictLookupIdx(obj, "Kids")
+	var pageIdx: I64 = -1
+	let pRaw = DictLookupIdx(obj, "P")
+	if pRaw >= 0 {
+		match resolver.arena.Get(pRaw) {
+			.Ref(pn, _) => {
+				match pageObjToIdx.Get(pn) {
+					.Some(pi) => {
+						pageIdx = pi
+					}
+					.None => {}
+				}
+			}
+			_ => {}
+		}
+	}
+	if DictLookupIdx(obj, "V") >= 0 || ft.Len() > 0 || kidsIdx < 0 {
+		let val = ResStrOr(resolver.DictGetString(obj, "V"), "")
+		if fullName.Len() > 0 || val.Len() > 0 {
+			out.Push(PdfFormField{
+				name: fullName
+				fieldType: ft
+				value: val
+				pageIndex: pageIdx
+			})
+		}
+	}
+	if kidsIdx >= 0 {
+		match resolver.ResolveObj(kidsIdx) {
+			.Ok(kObj) => {
+				match kObj {
+					.Array(kids) => {
+						var i: I64 = 0
+						for i < kids.Len() {
+							var kn: I64 = -1
+							match resolver.arena.Get(kids[i]) {
+								.Ref(n, _) => {
+									kn = n
+								}
+								_ => {}
+							}
+							var kd: I64 = 0
+							var ks: Map[I64, Bool] = Map.New()
+							match resolver.ResolveIdx(kids[i], var kd, var ks) {
+								.Ok(ki) => {
+									if ki >= 0 {
+										CollectFormFields(
+											resolver,
+											ki,
+											kn,
+											fullName,
+											ft,
+											pageObjToIdx,
+											depth + 1,
+											var visited,
+											var out
+										)
+									}
+								}
+								.Err(_) => {}
+							}
+							i += 1
+						}
+					}
+					_ => {}
+				}
+			}
+			.Err(_) => {}
+		}
+	}
+}

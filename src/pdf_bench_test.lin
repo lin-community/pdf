@@ -1,0 +1,90 @@
+//! Benchmark suite for `pdf@0.1.0` covering parsing, CJK extraction, Flate+Predictor decoding, and roundtrip.
+
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import std.testing
+
+@Bench
+fun BenchPdfParse50Pages(b: ^testing.Bench) {
+	let pdf = S_BuildMultiPagePdf(50)
+	let slice = pdf.AsSlice()
+	let opts = PdfOptions{}
+	b.SetBytes(pdf.Len())
+	b.Iter(() => {
+		match PdfDocument.Parse(slice, opts) {
+			.Ok(doc) => b.Keep(doc.PageCount())
+			.Err(_) => panic "BenchPdfParse50Pages failed"
+		}
+	})
+}
+
+@Bench
+fun BenchPdfExtractTextCjk(b: ^testing.Bench) {
+	let raw = Rt_PdfGenFixtureBytes()
+	let doc = match PdfDocument.Parse(raw.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(_) => panic "BenchPdfExtractTextCjk parse failed"
+	}
+	b.Iter(() => {
+		match doc.ExtractText(0) {
+			.Ok(spans) => b.Keep(spans.Len())
+			.Err(_) => panic "BenchPdfExtractTextCjk extract failed"
+		}
+	})
+}
+
+@Bench
+fun BenchPdfFlatePredictDecode(b: ^testing.Bench) {
+	let rowBytes: I64 = 1024
+	let rows: I64 = 256
+	let payload: List[U8] = List[U8].WithCapacity(rows * (rowBytes + 1))
+	var r: I64 = 0
+	for r < rows {
+		payload.Push(4u8) // Paeth filter
+		var x: I64 = 0
+		for x < rowBytes {
+			payload.Push((r * 13 + x * 7 & 0xFF) as U8)
+			x += 1
+		}
+		r += 1
+	}
+	let comp = gzip.ZlibCompress(payload)
+	let slice = comp.AsSlice()
+	let parms = DecodeParms{ predictor: 15; colors: 1; columns: rowBytes }
+	b.SetBytes(rows * rowBytes)
+	b.Iter(() => {
+		var budget = DecodeBudget.New(PdfLimits.Default())
+		match DecodeFilterStream("FlateDecode", slice, parms, var budget) {
+			.Ok(out) => b.Keep(out.Len())
+			.Err(_) => panic "BenchPdfFlatePredictDecode failed"
+		}
+	})
+}
+
+@Bench
+fun BenchPdfRoundtripParseExtract(b: ^testing.Bench) {
+	let raw = Rt_PdfGenFixtureBytes()
+	let slice = raw.AsSlice()
+	let opts = PdfOptions{}
+	b.SetBytes(raw.Len())
+	b.Iter(() => {
+		match PdfDocument.Parse(slice, opts) {
+			.Ok(doc) => {
+				var total: I64 = 0
+				var p: I64 = 0
+				for p < doc.PageCount() {
+					match doc.ExtractText(p) {
+						.Ok(spans) => {
+							total += spans.Len()
+						}
+						.Err(_) => panic "BenchPdfRoundtripParseExtract extract failed"
+					}
+					p += 1
+				}
+				b.Keep(total)
+			}
+			.Err(_) => panic "BenchPdfRoundtripParseExtract parse failed"
+		}
+	})
+}

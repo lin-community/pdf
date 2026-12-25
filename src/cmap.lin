@@ -1,0 +1,377 @@
+//! PDF text encoding tables (WinAnsi / MacRoman / UTF-16BE) and ToUnicode CMap parser.
+
+// WinAnsiEncoding (cp1252) codepoints for byte values 0x80..=0xFF.
+const WIN_ANSI_HIGH: Slice[U32] = [
+	0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+	0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+	0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+	0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+	0x00A0u32, 0x00A1u32, 0x00A2u32, 0x00A3u32, 0x00A4u32, 0x00A5u32, 0x00A6u32, 0x00A7u32,
+	0x00A8u32, 0x00A9u32, 0x00AAu32, 0x00ABu32, 0x00ACu32, 0x00ADu32, 0x00AEu32, 0x00AFu32,
+	0x00B0u32, 0x00B1u32, 0x00B2u32, 0x00B3u32, 0x00B4u32, 0x00B5u32, 0x00B6u32, 0x00B7u32,
+	0x00B8u32, 0x00B9u32, 0x00BAu32, 0x00BBu32, 0x00BCu32, 0x00BDu32, 0x00BEu32, 0x00BFu32,
+	0x00C0u32, 0x00C1u32, 0x00C2u32, 0x00C3u32, 0x00C4u32, 0x00C5u32, 0x00C6u32, 0x00C7u32,
+	0x00C8u32, 0x00C9u32, 0x00CAu32, 0x00CBu32, 0x00CCu32, 0x00CDu32, 0x00CEu32, 0x00CFu32,
+	0x00D0u32, 0x00D1u32, 0x00D2u32, 0x00D3u32, 0x00D4u32, 0x00D5u32, 0x00D6u32, 0x00D7u32,
+	0x00D8u32, 0x00D9u32, 0x00DAu32, 0x00DBu32, 0x00DCu32, 0x00DDu32, 0x00DEu32, 0x00DFu32,
+	0x00E0u32, 0x00E1u32, 0x00E2u32, 0x00E3u32, 0x00E4u32, 0x00E5u32, 0x00E6u32, 0x00E7u32,
+	0x00E8u32, 0x00E9u32, 0x00EAu32, 0x00EBu32, 0x00ECu32, 0x00EDu32, 0x00EEu32, 0x00EFu32,
+	0x00F0u32, 0x00F1u32, 0x00F2u32, 0x00F3u32, 0x00F4u32, 0x00F5u32, 0x00F6u32, 0x00F7u32,
+	0x00F8u32, 0x00F9u32, 0x00FAu32, 0x00FBu32, 0x00FCu32, 0x00FDu32, 0x00FEu32, 0x00FFu32
+]
+
+// MacRomanEncoding codepoints for byte values 0x80..=0xFF.
+const MAC_ROMAN_HIGH: Slice[U32] = [
+	0x00C4u32, 0x00C5u32, 0x00C7u32, 0x00C9u32, 0x00D1u32, 0x00D6u32, 0x00DCu32, 0x00E1u32,
+	0x00E0u32, 0x00E2u32, 0x00E4u32, 0x00E3u32, 0x00E5u32, 0x00E7u32, 0x00E9u32, 0x00E8u32,
+	0x00EAu32, 0x00EBu32, 0x00EDu32, 0x00ECu32, 0x00EEu32, 0x00EFu32, 0x00F1u32, 0x00F3u32,
+	0x00F2u32, 0x00F4u32, 0x00F6u32, 0x00F5u32, 0x00FAu32, 0x00F9u32, 0x00FBu32, 0x00FCu32,
+	0x2020u32, 0x00B0u32, 0x00A2u32, 0x00A3u32, 0x00A7u32, 0x2022u32, 0x00B6u32, 0x00DFu32,
+	0x00AEu32, 0x00A9u32, 0x2122u32, 0x00B4u32, 0x00A8u32, 0x2260u32, 0x00C6u32, 0x00D8u32,
+	0x221Eu32, 0x00B1u32, 0x2264u32, 0x2265u32, 0x00A5u32, 0x00B5u32, 0x2202u32, 0x2211u32,
+	0x220Fu32, 0x03C0u32, 0x222Bu32, 0x00AAu32, 0x00BAu32, 0x03A9u32, 0x00E6u32, 0x00F8u32,
+	0x00BFu32, 0x00A1u32, 0x00ACu32, 0x221Au32, 0x0192u32, 0x2248u32, 0x2206u32, 0x00ABu32,
+	0x00BBu32, 0x2026u32, 0x00A0u32, 0x00C0u32, 0x00C3u32, 0x00D5u32, 0x0152u32, 0x0153u32,
+	0x2013u32, 0x2014u32, 0x201Cu32, 0x201Du32, 0x2018u32, 0x2019u32, 0x00F7u32, 0x25CAu32,
+	0x00FFu32, 0x0178u32, 0x2044u32, 0x20ACu32, 0x2039u32, 0x203Au32, 0xFB01u32, 0xFB02u32,
+	0x2021u32, 0x00B7u32, 0x201Au32, 0x201Eu32, 0x2030u32, 0x00C2u32, 0x00CAu32, 0x00C1u32,
+	0x00CBu32, 0x00C8u32, 0x00CDu32, 0x00CEu32, 0x00CFu32, 0x00CCu32, 0x00D3u32, 0x00D4u32,
+	0xF8FFu32, 0x00D2u32, 0x00DAu32, 0x00DBu32, 0x00D9u32, 0x0131u32, 0x02C6u32, 0x02DCu32,
+	0x00AFu32, 0x02D8u32, 0x02D9u32, 0x02DAu32, 0x00B8u32, 0x02DDu32, 0x02DBu32, 0x02C7u32
+]
+
+fun AppendUtf8Codepoint(sb: StringBuilder, cp: U32) {
+	if cp <= 0x7Fu32 {
+		sb.AppendByte(cp as U8)
+	} else if cp <= 0x7FFu32 {
+		sb.AppendByte((0xC0u32 | (cp >> 6)) as U8)
+		sb.AppendByte((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else if cp <= 0xFFFFu32 {
+		sb.AppendByte((0xE0u32 | (cp >> 12)) as U8)
+		sb.AppendByte((0x80u32 | ((cp >> 6) & 0x3Fu32)) as U8)
+		sb.AppendByte((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else if cp <= 0x10FFFFu32 {
+		sb.AppendByte((0xF0u32 | (cp >> 18)) as U8)
+		sb.AppendByte((0x80u32 | ((cp >> 12) & 0x3Fu32)) as U8)
+		sb.AppendByte((0x80u32 | ((cp >> 6) & 0x3Fu32)) as U8)
+		sb.AppendByte((0x80u32 | (cp & 0x3Fu32)) as U8)
+	} else {
+		sb.AppendByte(0xEFu8)
+		sb.AppendByte(0xBFu8)
+		sb.AppendByte(0xBDu8)
+	}
+}
+
+fun DecodeUtf16BeBytes(bytes: Slice[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = bytes.Len()
+	for i + 1 < n {
+		let u1 = ((bytes[i] as U32) << 8) | (bytes[i + 1] as U32)
+		i += 2
+		if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 && i + 1 < n {
+			let u2 = ((bytes[i] as U32) << 8) | (bytes[i + 1] as U32)
+			if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+				i += 2
+				let cp = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+				AppendUtf8Codepoint(sb, cp)
+				continue
+			}
+		}
+		if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+			AppendUtf8Codepoint(sb, 0xFFFDu32)
+		} else {
+			AppendUtf8Codepoint(sb, u1)
+		}
+	}
+	sb.Build()
+}
+
+fun DecodeWinAnsiBytes(bytes: Slice[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b < 0x80u8 {
+			sb.AppendByte(b)
+		} else {
+			AppendUtf8Codepoint(sb, WIN_ANSI_HIGH[(b - 0x80u8) as I64])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun DecodeMacRomanBytes(bytes: Slice[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b < 0x80u8 {
+			sb.AppendByte(b)
+		} else {
+			AppendUtf8Codepoint(sb, MAC_ROMAN_HIGH[(b - 0x80u8) as I64])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Decodes a PDF text string (UTF-16BE with BOM, UTF-8 with BOM, or WinAnsi/PDFDocEncoding).
+fun DecodePdfTextString(bytes: Slice[U8]) -> String {
+	if bytes.Len() >= 2 && bytes[0] == 0xFEu8 && bytes[1] == 0xFFu8 {
+		return DecodeUtf16BeBytes(bytes[2..bytes.Len()])
+	}
+	if bytes.Len() >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+		return BytesToLossyUtf8(bytes[3..bytes.Len()])
+	}
+	DecodeWinAnsiBytes(bytes)
+}
+
+struct ToUnicodeCMap {
+	entries: Map[I64, String]
+	codeMinLen: I64
+	codeMaxLen: I64
+}
+
+fun BytesToKey(bytes: Slice[U8]) -> I64 {
+	var k: I64 = 0
+	var i: I64 = 0
+	for i < bytes.Len() && i < 4 {
+		k = (k << 8) | (bytes[i] as I64)
+		i += 1
+	}
+	k
+}
+
+fun PackCMapKey(len: I64, code: I64) -> I64 {
+	(len << 32) | (code & 0xFFFFFFFF)
+}
+
+fun ParseToUnicodeCMap(data: Slice[U8], maxEntries: I64) -> ToUnicodeCMap ! PdfError {
+	let entries: Map[I64, String] = Map.New()
+	var codeMinLen: I64 = 0
+	var codeMaxLen: I64 = 0
+	var cur = PdfCursor.New(data.Len(), 0)
+	let tokens: List[PdfToken] = []
+	for true {
+		let tok = try cur.NextToken(data, 65536)
+		match tok.kind {
+			.Eof => break
+			.Word(w) => {
+				if w == "endcodespacerange" {
+					var i: I64 = 0
+					for i + 1 < tokens.Len() {
+						let sLen = TokenStrLen(tokens[i])
+						let eLen = TokenStrLen(tokens[i + 1])
+						if sLen > 0 {
+							if codeMinLen == 0 || sLen < codeMinLen {
+								codeMinLen = sLen
+							}
+							if sLen > codeMaxLen {
+								codeMaxLen = sLen
+							}
+						}
+						if eLen > 0 {
+							if codeMinLen == 0 || eLen < codeMinLen {
+								codeMinLen = eLen
+							}
+							if eLen > codeMaxLen {
+								codeMaxLen = eLen
+							}
+						}
+						i += 2
+					}
+					tokens.Clear()
+				} else if w == "beginbfchar" || w == "beginbfrange" || w == "begincodespacerange" {
+					tokens.Clear()
+				} else if w == "endbfchar" {
+					var i: I64 = 0
+					for i + 1 < tokens.Len() {
+						let srcBytes = TokenStrBytes(tokens[i])
+						let dstBytes = TokenStrBytes(tokens[i + 1])
+						if srcBytes.Len() > 0 && srcBytes.Len() <= 4 {
+							if entries.Len() >= maxEntries {
+								return .Err(PdfError.New(.LimitExceeded, "ToUnicode CMap exceeds maxCmapEntries"))
+							}
+							let key = PackCMapKey(srcBytes.Len(), BytesToKey(srcBytes))
+							entries.Set(key, DecodeUtf16BeBytes(dstBytes))
+						}
+						i += 2
+					}
+					tokens.Clear()
+				} else if w == "endbfrange" {
+					var i: I64 = 0
+					for i + 2 < tokens.Len() {
+						let loBytes = TokenStrBytes(tokens[i])
+						let hiBytes = TokenStrBytes(tokens[i + 1])
+						let third = tokens[i + 2]
+						let codeLen = loBytes.Len()
+						if codeLen > 0 && codeLen <= 4 && codeLen == hiBytes.Len() {
+							let lo = BytesToKey(loBytes)
+							let hi = BytesToKey(hiBytes)
+							if hi >= lo {
+								match third.kind {
+									.Str(dstList) => {
+										let count = hi - lo + 1
+										if count > maxEntries || entries.Len() + count > maxEntries {
+											return .Err(PdfError.New(
+												.LimitExceeded,
+												"ToUnicode CMap bfrange exceeds maxCmapEntries"
+											))
+										}
+										let dstBytes = dstList.AsSlice()
+										var baseCp: U32 = 0
+										var isSurrogatePair = false
+										if dstBytes.Len() == 4 {
+											let u1 = ((dstBytes[0] as U32) << 8) | (dstBytes[1] as U32)
+											let u2 = ((dstBytes[2] as U32) << 8) | (dstBytes[3] as U32)
+											if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 &&
+													u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+												baseCp = 0x10000u32 + ((u1 - 0xD800u32) << 10) + (u2 - 0xDC00u32)
+												isSurrogatePair = true
+											}
+										}
+										var c = lo
+										for c <= hi {
+											let delta = (c - lo) as U32
+											let mapped = if dstBytes.Len() == 2 {
+												let cp = (((dstBytes[0] as U32) << 8) | (dstBytes[1] as U32)) + delta
+												let sb = StringBuilder.New()
+												AppendUtf8Codepoint(sb, cp)
+												sb.Build()
+											} else if isSurrogatePair {
+												let sb = StringBuilder.New()
+												AppendUtf8Codepoint(sb, baseCp + delta)
+												sb.Build()
+											} else {
+												DecodeUtf16BeBytes(dstBytes)
+											}
+											entries.Set(PackCMapKey(codeLen, c), mapped)
+											c += 1
+										}
+										i += 3
+									}
+									.ArrayStart => {
+										var j = i + 3
+										var c = lo
+										for j < tokens.Len() {
+											let elem = tokens[j]
+											j += 1
+											match elem.kind {
+												.ArrayEnd => break
+												.Str(dl) => {
+													if c <= hi {
+														if entries.Len() >= maxEntries {
+															return .Err(PdfError.New(
+																.LimitExceeded,
+																"ToUnicode CMap exceeds maxCmapEntries"
+															))
+														}
+														entries.Set(
+															PackCMapKey(codeLen, c),
+															DecodeUtf16BeBytes(dl.AsSlice())
+														)
+														c += 1
+													}
+												}
+												_ => {}
+											}
+										}
+										i = j
+									}
+									_ => {
+										i += 3
+									}
+								}
+							} else {
+								i += 3
+							}
+						} else {
+							i += 3
+						}
+					}
+					tokens.Clear()
+				} else {
+					tokens.Push(tok)
+				}
+			}
+			_ => {
+				tokens.Push(tok)
+			}
+		}
+	}
+	if codeMinLen == 0 {
+		codeMinLen = 1
+		codeMaxLen = 2
+	}
+	.Ok(ToUnicodeCMap{ entries: entries; codeMinLen: codeMinLen; codeMaxLen: codeMaxLen })
+}
+
+fun TokenStrLen(tok: PdfToken) -> I64 {
+	match tok.kind {
+		.Str(b) => b.Len()
+		_ => 0
+	}
+}
+
+fun TokenStrBytes(tok: PdfToken) -> Slice[U8] {
+	match tok.kind {
+		.Str(b) => b.AsSlice()
+		_ => b""
+	}
+}
+
+fun DecodeBytesWithCMap(cmap: ToUnicodeCMap, raw: Slice[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = raw.Len()
+	let maxLen = if cmap.codeMaxLen > 4 {
+		4
+	} else if cmap.codeMaxLen < 1 {
+		1
+	} else {
+		cmap.codeMaxLen
+	}
+	let minLen = if cmap.codeMinLen < 1 {
+		1
+	} else {
+		cmap.codeMinLen
+	}
+	for i < n {
+		var matched = false
+		var l = maxLen
+		if l > n - i {
+			l = n - i
+		}
+		for l >= minLen {
+			let code = BytesToKey(raw[i..i + l])
+			match cmap.entries.Get(PackCMapKey(l, code)) {
+				.Some(s) => {
+					sb.Append(s)
+					i += l
+					matched = true
+					break
+				}
+				.None => {}
+			}
+			l -= 1
+		}
+		if !matched {
+			let step = if minLen <= n - i { minLen } else { 1 }
+			if step == 2 {
+				let u = ((raw[i] as U32) << 8) | (raw[i + 1] as U32)
+				AppendUtf8Codepoint(sb, u)
+			} else {
+				let b = raw[i]
+				if b < 0x80u8 {
+					sb.AppendByte(b)
+				} else {
+					AppendUtf8Codepoint(sb, WIN_ANSI_HIGH[(b - 0x80u8) as I64])
+				}
+			}
+			i += step
+		}
+	}
+	sb.Build()
+}

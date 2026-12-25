@@ -1,0 +1,491 @@
+//! PDF stream filter decoders and PNG/TIFF predictor reversal with strict byte budgets.
+
+import gzip
+import image
+
+struct DecodeParms {
+	predictor: I64 = 1
+	colors: I64 = 1
+	bitsPerComponent: I64 = 8
+	columns: I64 = 1
+	earlyChange: I64 = 1
+}
+
+fun DecodeFilterStream(
+	filterName: String,
+	raw: Slice[U8],
+	parms: DecodeParms,
+	var budget: DecodeBudget
+) -> List[U8] ! PdfError {
+	let rem = budget.Remaining()
+	if rem <= 0 {
+		return .Err(PdfError.New(.LimitExceeded, "total decoded byte budget exhausted"))
+	}
+	if filterName == "FlateDecode" || filterName == "Fl" {
+		let inList = List[U8].WithCapacity(raw.Len())
+		if raw.Len() > 0 {
+			inList.AppendSlice(raw)
+		}
+		let decoded = match gzip.ZlibDecompressWithLimit(inList, rem) {
+			.Ok(d) => d
+			.Err(ge) => {
+				match ge.kind {
+					.LimitExceeded => return .Err(PdfError.New(.LimitExceeded, "FlateDecode exceeded stream limit: " + ge.ToString()))
+					_ => {
+						// Fallback for rare PDFs whose FlateDecode stream omits zlib header/trailer.
+						match gzip.DeflateDecompressWithLimit(inList, rem) {
+							.Ok(d2) => d2
+							.Err(ge2) => {
+								match ge2.kind {
+									.LimitExceeded => return .Err(PdfError.New(.LimitExceeded, "FlateDecode exceeded stream limit: " + ge2.ToString()))
+									_ => return .Err(PdfError.New(.CorruptStream, "FlateDecode failed: " + ge.ToString()))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		try budget.Consume(decoded.Len())
+		if parms.predictor > 1 {
+			return ApplyPredictor(decoded.AsSlice(), parms, budget)
+		}
+		return .Ok(decoded)
+	}
+	if filterName == "ASCIIHexDecode" || filterName == "AHx" {
+		let decoded = try DecodeAsciiHex(raw, rem)
+		try budget.Consume(decoded.Len())
+		return .Ok(decoded)
+	}
+	if filterName == "ASCII85Decode" || filterName == "A85" {
+		let decoded = try DecodeAscii85(raw, rem)
+		try budget.Consume(decoded.Len())
+		return .Ok(decoded)
+	}
+	if filterName == "LZWDecode" || filterName == "LZW" {
+		let decoded = try DecodeLzw(raw, parms.earlyChange != 0, rem)
+		try budget.Consume(decoded.Len())
+		if parms.predictor > 1 {
+			return ApplyPredictor(decoded.AsSlice(), parms, budget)
+		}
+		return .Ok(decoded)
+	}
+	if filterName == "RunLengthDecode" || filterName == "RL" {
+		let decoded = try DecodeRunLength(raw, rem)
+		try budget.Consume(decoded.Len())
+		return .Ok(decoded)
+	}
+	if filterName == "DCTDecode" || filterName == "DCT" {
+		let inList = List[U8].WithCapacity(raw.Len())
+		if raw.Len() > 0 {
+			inList.AppendSlice(raw)
+		}
+		let img = match image.DecodeJpeg(inList) {
+			.Ok(im) => im
+			.Err(msg) => return .Err(PdfError.New(.CorruptStream, "DCTDecode failed: " + msg))
+		}
+		if img.width <= 0 || img.height <= 0 {
+			return .Err(PdfError.New(.CorruptStream, "DCTDecode returned empty image"))
+		}
+		try budget.Consume(img.pixels.Len())
+		return .Ok(img.pixels)
+	}
+	.Err(PdfError.New(.UnsupportedFilter, "unsupported PDF stream filter: " + filterName))
+}
+
+fun DecodeAsciiHex(raw: Slice[U8], maxOut: I64) -> List[U8] ! PdfError {
+	let out: List[U8] = []
+	var haveHi = false
+	var hi: I64 = 0
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw[i]
+		i += 1
+		if b == b'>' {
+			break
+		}
+		if IsPdfWhitespace(b) {
+			continue
+		}
+		let v = HexVal(b)
+		if v < 0 {
+			return .Err(PdfError.New(.CorruptStream, "invalid hex digit in ASCIIHexDecode"))
+		}
+		if !haveHi {
+			hi = v
+			haveHi = true
+		} else {
+			if out.Len() >= maxOut {
+				return .Err(PdfError.New(.LimitExceeded, "ASCIIHexDecode exceeded stream limit"))
+			}
+			out.Push(((hi << 4) | v) as U8)
+			haveHi = false
+		}
+	}
+	if haveHi {
+		if out.Len() >= maxOut {
+			return .Err(PdfError.New(.LimitExceeded, "ASCIIHexDecode exceeded stream limit"))
+		}
+		out.Push((hi << 4) as U8)
+	}
+	.Ok(out)
+}
+
+fun DecodeAscii85(raw: Slice[U8], maxOut: I64) -> List[U8] ! PdfError {
+	let out: List[U8] = []
+	var group: Array[U64, 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw[i]
+		i += 1
+		if IsPdfWhitespace(b) {
+			continue
+		}
+		if b == b'~' {
+			if i < raw.Len() && raw[i] == b'>' {
+				break
+			}
+			return .Err(PdfError.New(.CorruptStream, "invalid '~' sequence in ASCII85Decode"))
+		}
+		if b == b'z' {
+			if count != 0 {
+				return .Err(PdfError.New(.CorruptStream, "unexpected 'z' inside ASCII85Decode tuple"))
+			}
+			if out.Len() > maxOut - 4 {
+				return .Err(PdfError.New(.LimitExceeded, "ASCII85Decode exceeded stream limit"))
+			}
+			out.Push(0u8)
+			out.Push(0u8)
+			out.Push(0u8)
+			out.Push(0u8)
+			continue
+		}
+		if b < b'!' || b > b'u' {
+			return .Err(PdfError.New(.CorruptStream, "invalid character in ASCII85Decode"))
+		}
+		group[count] = (b - b'!') as U64
+		count += 1
+		if count == 5 {
+			let acc = group[0] * 52200625u64 + group[1] * 614125u64 + group[2] * 7225u64 + group[3] * 85u64 + group[4]
+			if acc > 0xFFFFFFFFu64 {
+				return .Err(PdfError.New(.CorruptStream, "ASCII85Decode tuple overflow"))
+			}
+			if out.Len() > maxOut - 4 {
+				return .Err(PdfError.New(.LimitExceeded, "ASCII85Decode exceeded stream limit"))
+			}
+			out.Push(((acc >> 24) & 0xFFu64) as U8)
+			out.Push(((acc >> 16) & 0xFFu64) as U8)
+			out.Push(((acc >> 8) & 0xFFu64) as U8)
+			out.Push((acc & 0xFFu64) as U8)
+			count = 0
+		}
+	}
+	if count == 1 {
+		return .Err(PdfError.New(.CorruptStream, "truncated single-digit ASCII85Decode tuple"))
+	}
+	if count > 1 {
+		var k = count
+		for k < 5 {
+			group[k] = 84u64
+			k += 1
+		}
+		let acc = group[0] * 52200625u64 + group[1] * 614125u64 + group[2] * 7225u64 + group[3] * 85u64 + group[4]
+		let emit = count - 1
+		if out.Len() > maxOut - emit {
+			return .Err(PdfError.New(.LimitExceeded, "ASCII85Decode exceeded stream limit"))
+		}
+		if emit >= 1 {
+			out.Push(((acc >> 24) & 0xFFu64) as U8)
+		}
+		if emit >= 2 {
+			out.Push(((acc >> 16) & 0xFFu64) as U8)
+		}
+		if emit >= 3 {
+			out.Push(((acc >> 8) & 0xFFu64) as U8)
+		}
+	}
+	.Ok(out)
+}
+
+fun DecodeRunLength(raw: Slice[U8], maxOut: I64) -> List[U8] ! PdfError {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < raw.Len() {
+		let lenByte = raw[i] as I64
+		i += 1
+		if lenByte == 128 {
+			break
+		}
+		if lenByte < 128 {
+			let n = lenByte + 1
+			if i + n > raw.Len() {
+				return .Err(PdfError.New(.CorruptStream, "truncated literal run in RunLengthDecode"))
+			}
+			if out.Len() > maxOut - n {
+				return .Err(PdfError.New(.LimitExceeded, "RunLengthDecode exceeded stream limit"))
+			}
+			out.AppendSlice(raw[i..i + n])
+			i += n
+		} else {
+			if i >= raw.Len() {
+				return .Err(PdfError.New(.CorruptStream, "truncated repeat run in RunLengthDecode"))
+			}
+			let n = 257 - lenByte
+			let val = raw[i]
+			i += 1
+			if out.Len() > maxOut - n {
+				return .Err(PdfError.New(.LimitExceeded, "RunLengthDecode exceeded stream limit"))
+			}
+			var k: I64 = 0
+			for k < n {
+				out.Push(val)
+				k += 1
+			}
+		}
+	}
+	.Ok(out)
+}
+
+fun ReadBitsMsb(raw: Slice[U8], bitPos: I64, numBits: I64) -> ?I64 {
+	if bitPos + numBits > raw.Len() * 8 {
+		return .None
+	}
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < numBits {
+		let bp = bitPos + i
+		let byteVal = raw[bp >> 3] as I64
+		let shift = 7 - (bp & 7)
+		val = (val << 1) | ((byteVal >> shift) & 1)
+		i += 1
+	}
+	.Some(val)
+}
+
+fun DecodeLzw(raw: Slice[U8], earlyChange: Bool, maxOut: I64) -> List[U8] ! PdfError {
+	let CLEAR: I64 = 256
+	let EOD: I64 = 257
+	let prefix = List[I32].WithCapacity(4096)
+	let suffix = List[U8].WithCapacity(4096)
+	let firstChar = List[U8].WithCapacity(4096)
+	var init: I64 = 0
+	for init < 4096 {
+		prefix.Push(-1)
+		suffix.Push(0u8)
+		firstChar.Push(0u8)
+		init += 1
+	}
+	var i: I64 = 0
+	for i < 256 {
+		prefix[i] = -1
+		suffix[i] = i as U8
+		firstChar[i] = i as U8
+		i += 1
+	}
+	var nextCode: I64 = 258
+	var codeBits: I64 = 9
+	var prevCode: I64 = -1
+	var bitPos: I64 = 0
+	let out: List[U8] = []
+	let stack: List[U8] = []
+	let earlyAdj: I64 = if earlyChange { 1 } else { 0 }
+
+	for true {
+		let code = match ReadBitsMsb(raw, bitPos, codeBits) {
+			.Some(c) => c
+			.None => break
+		}
+		bitPos += codeBits
+		if code == EOD {
+			break
+		}
+		if code == CLEAR {
+			nextCode = 258
+			codeBits = 9
+			prevCode = -1
+			continue
+		}
+		if code > nextCode || code >= 4096 {
+			return .Err(PdfError.New(.CorruptStream, "invalid code in LZWDecode stream"))
+		}
+		stack.Clear()
+		if code < nextCode {
+			var cur = code
+			var guard: I64 = 0
+			for cur >= 0 {
+				if guard > 4096 {
+					return .Err(PdfError.New(.CorruptStream, "LZW dictionary loop"))
+				}
+				stack.Push(suffix[cur])
+				cur = prefix[cur] as I64
+				guard += 1
+			}
+		} else {
+			if prevCode < 0 {
+				return .Err(PdfError.New(.CorruptStream, "LZW KwKwK code without previous code"))
+			}
+			stack.Push(firstChar[prevCode])
+			var cur = prevCode
+			var guard: I64 = 0
+			for cur >= 0 {
+				if guard > 4096 {
+					return .Err(PdfError.New(.CorruptStream, "LZW dictionary loop"))
+				}
+				stack.Push(suffix[cur])
+				cur = prefix[cur] as I64
+				guard += 1
+			}
+		}
+		let runLen = stack.Len()
+		if out.Len() > maxOut - runLen {
+			return .Err(PdfError.New(.LimitExceeded, "LZWDecode exceeded stream limit"))
+		}
+		let newFirst = stack[runLen - 1]
+		var sIdx = runLen - 1
+		for sIdx >= 0 {
+			out.Push(stack[sIdx])
+			sIdx -= 1
+		}
+		if prevCode >= 0 && nextCode < 4096 {
+			prefix[nextCode] = prevCode as I32
+			suffix[nextCode] = newFirst
+			firstChar[nextCode] = firstChar[prevCode]
+			nextCode += 1
+			if nextCode + earlyAdj == 512 && codeBits < 10 {
+				codeBits = 10
+			} else if nextCode + earlyAdj == 1024 && codeBits < 11 {
+				codeBits = 11
+			} else if nextCode + earlyAdj == 2048 && codeBits < 12 {
+				codeBits = 12
+			}
+		}
+		prevCode = code
+	}
+	.Ok(out)
+}
+
+fun PaethPredictor(a: I64, b: I64, c: I64) -> I64 {
+	let p = a + b - c
+	let pa = if p >= a { p - a } else { a - p }
+	let pb = if p >= b { p - b } else { b - p }
+	let pc = if p >= c { p - c } else { c - p }
+	if pa <= pb && pa <= pc {
+		a
+	} else if pb <= pc {
+		b
+	} else {
+		c
+	}
+}
+
+fun ApplyPredictor(data: Slice[U8], parms: DecodeParms, budget: DecodeBudget) -> List[U8] ! PdfError {
+	if parms.colors < 1 || parms.columns < 1 {
+		return .Err(PdfError.New(.CorruptStream, "invalid predictor colors/columns"))
+	}
+	if parms.bitsPerComponent != 1 && parms.bitsPerComponent != 2 &&
+			parms.bitsPerComponent != 4 && parms.bitsPerComponent != 8 &&
+			parms.bitsPerComponent != 16 {
+		return .Err(PdfError.New(.CorruptStream, "unsupported BitsPerComponent for predictor"))
+	}
+	if parms.columns > 10000000 || parms.colors > 16 {
+		return .Err(PdfError.New(.LimitExceeded, "predictor row dimensions exceed limit"))
+	}
+	let bitsPerPixel = parms.colors * parms.bitsPerComponent
+	let bpp = (bitsPerPixel + 7) / 8
+	let rowBytes = (parms.columns * bitsPerPixel + 7) / 8
+	if rowBytes <= 0 || rowBytes > budget.maxStreamBytes {
+		return .Err(PdfError.New(.LimitExceeded, "predictor row size exceeds limit"))
+	}
+	if parms.predictor == 2 {
+		return ApplyTiffPredictor2(data, rowBytes, parms.colors, parms.bitsPerComponent)
+	}
+	if parms.predictor >= 10 && parms.predictor <= 15 {
+		return ApplyPngPredictor(data, rowBytes, bpp, budget.maxStreamBytes)
+	}
+	.Err(PdfError.New(.UnsupportedFilter, "unsupported predictor value: " + parms.predictor.ToString()))
+}
+
+fun ApplyTiffPredictor2(data: Slice[U8], rowBytes: I64, colors: I64, bpc: I64) -> List[U8] ! PdfError {
+	let out = List[U8].WithCapacity(data.Len())
+	out.AppendSlice(data)
+	if bpc != 8 && bpc != 16 {
+		return .Ok(out)
+	}
+	let numRows = data.Len() / rowBytes
+	var r: I64 = 0
+	for r < numRows {
+		let base = r * rowBytes
+		if bpc == 8 {
+			var x = colors
+			for x < rowBytes {
+				out[base + x] = (out[base + x] as I64 + out[base + x - colors] as I64 & 0xFF) as U8
+				x += 1
+			}
+		} else {
+			let step = colors * 2
+			var x = step
+			for x + 1 < rowBytes {
+				let cur = ((out[base + x] as I64) << 8) | (out[base + x + 1] as I64)
+				let prev = ((out[base + x - step] as I64) << 8) | (out[base + x - step + 1] as I64)
+				let sum = cur + prev & 0xFFFF
+				out[base + x] = (sum >> 8) as U8
+				out[base + x + 1] = (sum & 0xFF) as U8
+				x += 2
+			}
+		}
+		r += 1
+	}
+	.Ok(out)
+}
+
+fun ApplyPngPredictor(data: Slice[U8], rowBytes: I64, bpp: I64, maxOut: I64) -> List[U8] ! PdfError {
+	let stride = rowBytes + 1
+	if stride <= 1 {
+		return .Err(PdfError.New(.CorruptStream, "invalid PNG predictor stride"))
+	}
+	let numRows = data.Len() / stride
+	if numRows > 0 && numRows > maxOut / rowBytes {
+		return .Err(PdfError.New(.LimitExceeded, "PNG predictor output exceeds limit"))
+	}
+	let out = List[U8].WithCapacity(numRows * rowBytes)
+	var r: I64 = 0
+	for r < numRows {
+		let srcBase = r * stride
+		let filterType = data[srcBase] as I64
+		let dstBase = r * rowBytes
+		let prevBase = dstBase - rowBytes
+		var x: I64 = 0
+		for x < rowBytes {
+			let rawByte = data[srcBase + 1 + x] as I64
+			let left = if x >= bpp {
+				out[dstBase + x - bpp] as I64
+			} else {
+				0
+			}
+			let up = if r > 0 { out[prevBase + x] as I64 } else { 0 }
+			let upLeft = if r > 0 && x >= bpp {
+				out[prevBase + x - bpp] as I64
+			} else {
+				0
+			}
+			let recon = if filterType == 0 {
+				rawByte
+			} else if filterType == 1 {
+				rawByte + left & 0xFF
+			} else if filterType == 2 {
+				rawByte + up & 0xFF
+			} else if filterType == 3 {
+				rawByte + ((left + up) >> 1) & 0xFF
+			} else if filterType == 4 {
+				rawByte + PaethPredictor(left, up, upLeft) & 0xFF
+			} else {
+				return .Err(PdfError.New(.CorruptStream, "invalid PNG predictor filter byte: " + filterType.ToString()))
+			}
+			out.Push(recon as U8)
+			x += 1
+		}
+		r += 1
+	}
+	.Ok(out)
+}

@@ -1,0 +1,82 @@
+//! Structured error types for PDF parsing, stream decoding, and extraction.
+
+/// Error category returned by `pdf` operations.
+pub enum PdfErrorKind {
+	InvalidFormat
+	Truncated
+	UnsupportedVersion
+	UnsupportedFilter
+	UnsupportedEncryption
+	CorruptXref
+	CorruptStream
+	CyclicReference
+	LimitExceeded
+	InvalidArgument
+}
+
+def PdfErrorKind {
+	/// Returns a stable uppercase-free tag describing the error category.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidFormat => "InvalidFormat"
+			.Truncated => "Truncated"
+			.UnsupportedVersion => "UnsupportedVersion"
+			.UnsupportedFilter => "UnsupportedFilter"
+			.UnsupportedEncryption => "UnsupportedEncryption"
+			.CorruptXref => "CorruptXref"
+			.CorruptStream => "CorruptStream"
+			.CyclicReference => "CyclicReference"
+			.LimitExceeded => "LimitExceeded"
+			.InvalidArgument => "InvalidArgument"
+		}
+	}
+}
+
+/// Structured error containing category, message, and optional object/byte location.
+pub struct PdfError {
+	pub kind: PdfErrorKind
+	pub message: String
+	pub objNum: I64 = -1
+	pub offset: I64 = -1
+}
+
+def PdfError {
+	/// Creates a `PdfError` without object or offset context.
+	pub fun New(kind: PdfErrorKind, message: String) -> PdfError {
+		PdfError{
+			kind: kind
+			message: message
+			objNum: -1
+			offset: -1
+		}
+	}
+
+	/// Creates a `PdfError` annotated with object number and byte offset.
+	pub fun At(kind: PdfErrorKind, message: String, objNum: I64, offset: I64) -> PdfError {
+		PdfError{
+			kind: kind
+			message: message
+			objNum: objNum
+			offset: offset
+		}
+	}
+}
+
+def PdfError: ToString {
+	pub fun ToString(self) -> String {
+		let sb = StringBuilder.New()
+		sb.Append("pdf(")
+		sb.Append(self.kind.Name())
+		if self.objNum >= 0 {
+			sb.Append(", obj=")
+			sb.Append(self.objNum.ToString())
+		}
+		if self.offset >= 0 {
+			sb.Append(", off=")
+			sb.Append(self.offset.ToString())
+		}
+		sb.Append("): ")
+		sb.Append(self.message)
+		sb.Build()
+	}
+}

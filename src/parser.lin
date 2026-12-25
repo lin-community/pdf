@@ -1,0 +1,324 @@
+//! Flat-arena PDF object parser and dictionary/array accessor helpers.
+
+struct PdfArena {
+	items: List[PdfObject]
+	maxObjects: I64
+}
+
+def PdfArena {
+	fun New(maxObjects: I64) -> PdfArena {
+		PdfArena{ items: []; maxObjects: maxObjects }
+	}
+
+	fun Push(var self, obj: PdfObject) -> I32 ! PdfError {
+		let maxCap = self.maxObjects * 8 + 1024
+		if self.items.Len() >= maxCap {
+			return .Err(PdfError.New(.LimitExceeded, "object arena exceeds configured limit"))
+		}
+		let idx = self.items.Len() as I32
+		self.items.Push(obj)
+		.Ok(idx)
+	}
+
+	fun Get(self, idx: I32) -> PdfObject {
+		if idx < 0 || idx as I64 >= self.items.Len() {
+			return .Null
+		}
+		self.items[idx as I64]
+	}
+}
+
+fun ParsePdfObject(
+	data: Slice[U8],
+	var cur: PdfCursor,
+	var arena: PdfArena,
+	limits: PdfLimits,
+	depth: I64
+) -> I32 ! PdfError {
+	if depth > limits.maxNestDepth {
+		return .Err(PdfError.At(.LimitExceeded, "nesting depth exceeds maxNestDepth", -1, cur.pos))
+	}
+	let tok = try cur.NextToken(data, limits.maxStreamBytes)
+	match tok.kind {
+		.Eof => return .Err(PdfError.At(.Truncated, "unexpected EOF while parsing PDF object", -1, tok.start))
+		.Int(v) => {
+			// Check for indirect reference: `<int> <nonneg-int> R`
+			if v >= 0 {
+				let save = cur
+				var look = cur
+				match look.NextToken(data, limits.maxStreamBytes) {
+					.Ok(t2) => {
+						match t2.kind {
+							.Int(gen) => {
+								if gen >= 0 {
+									match look.NextToken(data, limits.maxStreamBytes) {
+										.Ok(t3) => {
+											match t3.kind {
+												.Word(w) => {
+													if w == "R" {
+														cur = look
+														return arena.Push(.Ref(v, gen))
+													}
+												}
+												_ => {}
+											}
+										}
+										.Err(_) => {}
+									}
+								}
+							}
+							_ => {}
+						}
+					}
+					.Err(_) => {}
+				}
+				cur = save
+			}
+			arena.Push(.Int(v))
+		}
+		.Real(f) => arena.Push(.Real(f))
+		.Name(s) => arena.Push(.Name(s))
+		.Str(bytes) => arena.Push(.Str(bytes))
+		.Word(w) => {
+			if w == "true" {
+				arena.Push(.Bool(true))
+			} else if w == "false" {
+				arena.Push(.Bool(false))
+			} else if w == "null" {
+				arena.Push(.Null)
+			} else {
+				.Err(PdfError.At(.InvalidFormat, "unexpected keyword in object: " + w, -1, tok.start))
+			}
+		}
+		.ArrayStart => {
+			let nextDepth = depth + 1
+			if nextDepth > limits.maxNestDepth {
+				return .Err(PdfError.At(.LimitExceeded, "array nesting depth exceeds maxNestDepth", -1, tok.start))
+			}
+			let elems: List[I32] = []
+			for true {
+				let peek = try cur.PeekToken(data, limits.maxStreamBytes)
+				match peek.kind {
+					.ArrayEnd => {
+						_ = try cur.NextToken(data, limits.maxStreamBytes)
+						break
+					}
+					.Eof => return .Err(PdfError.At(.Truncated, "unterminated array", -1, tok.start))
+					_ => {
+						let child = try ParsePdfObject(data, var cur, var arena, limits, nextDepth)
+						elems.Push(child)
+					}
+				}
+			}
+			arena.Push(.Array(elems))
+		}
+		.DictStart => {
+			let nextDepth = depth + 1
+			if nextDepth > limits.maxNestDepth {
+				return .Err(PdfError.At(.LimitExceeded, "dict nesting depth exceeds maxNestDepth", -1, tok.start))
+			}
+			let entries: List[struct(String, I32)] = []
+			for true {
+				let keyTok = try cur.NextToken(data, limits.maxStreamBytes)
+				match keyTok.kind {
+					.DictEnd => break
+					.Eof => return .Err(PdfError.At(.Truncated, "unterminated dictionary", -1, tok.start))
+					.Name(k) => {
+						let valIdx = try ParsePdfObject(data, var cur, var arena, limits, nextDepth)
+						entries.Push(.(k, valIdx))
+					}
+					_ => return .Err(PdfError.At(.InvalidFormat, "dictionary key must be a PDF name", -1, keyTok.start))
+				}
+			}
+			arena.Push(.Dict(entries))
+		}
+		.ArrayEnd => .Err(PdfError.At(.InvalidFormat, "unexpected ']'", -1, tok.start))
+		.DictEnd => .Err(PdfError.At(.InvalidFormat, "unexpected '>>'", -1, tok.start))
+	}
+}
+
+/// Parses `<objNum> <genNum> obj <object> [stream ... endstream] endobj` starting at `offset`.
+fun ParseIndirectObjectAt(
+	data: Slice[U8],
+	offset: I64,
+	expectedObjNum: I64,
+	var arena: PdfArena,
+	limits: PdfLimits
+) -> I32 ! PdfError {
+	if offset < 0 || offset >= data.Len() {
+		return .Err(PdfError.At(.CorruptXref, "object offset out of range", expectedObjNum, offset))
+	}
+	var cur = PdfCursor.New(data.Len(), offset)
+	let tObj = try cur.NextToken(data, limits.maxStreamBytes)
+	let objNum = match tObj.kind {
+		.Int(v) => v
+		_ => return .Err(PdfError.At(.InvalidFormat, "expected object number", expectedObjNum, offset))
+	}
+	let tGen = try cur.NextToken(data, limits.maxStreamBytes)
+	_ = match tGen.kind {
+		.Int(v) => v
+		_ => return .Err(PdfError.At(.InvalidFormat, "expected generation number", objNum, tGen.start))
+	}
+	let tKw = try cur.NextToken(data, limits.maxStreamBytes)
+	match tKw.kind {
+		.Word(w) => {
+			if w != "obj" {
+				return .Err(PdfError.At(.InvalidFormat, "expected 'obj' keyword", objNum, tKw.start))
+			}
+		}
+		_ => return .Err(PdfError.At(.InvalidFormat, "expected 'obj' keyword", objNum, tKw.start))
+	}
+	let valIdx = try ParsePdfObject(data, var cur, var arena, limits, 0)
+	let afterObj = cur.PeekToken(data, limits.maxStreamBytes)
+	match afterObj {
+		.Ok(tok) => {
+			match tok.kind {
+				.Word(w) => {
+					if w == "stream" {
+						_ = try cur.NextToken(data, limits.maxStreamBytes)
+						cur.SkipLineEol(data)
+						let streamStart = cur.pos
+						let dictObj = arena.Get(valIdx)
+						var rawLen: I64 = -1
+						match DictGetIntRaw(arena, dictObj, "Length") {
+							.Some(lv) => {
+								rawLen = lv
+							}
+							.None => {}
+						}
+						var streamEnd: I64 = -1
+						if rawLen >= 0 && rawLen <= data.Len() - streamStart {
+							let candEnd = streamStart + rawLen
+							if LooksLikeEndStream(data, candEnd) {
+								streamEnd = candEnd
+							}
+						}
+						if streamEnd < 0 {
+							match FindEndStream(data, streamStart) {
+								.Some(found) => {
+									streamEnd = found
+								}
+								.None => return .Err(PdfError.At(.Truncated, "missing 'endstream' marker", objNum, streamStart))
+							}
+						}
+						if streamEnd < streamStart {
+							streamEnd = streamStart
+						}
+						let byteLen = streamEnd - streamStart
+						if byteLen > limits.maxInputBytes {
+							return .Err(PdfError.At(.LimitExceeded, "raw stream length exceeds maxInputBytes", objNum, streamStart))
+						}
+						let rawBytes = List[U8].WithCapacity(byteLen)
+						if byteLen > 0 {
+							rawBytes.AppendSlice(data[streamStart..streamEnd])
+						}
+						return arena.Push(.Stream(valIdx, rawBytes))
+					}
+				}
+				_ => {}
+			}
+		}
+		.Err(_) => {}
+	}
+	.Ok(valIdx)
+}
+
+fun LooksLikeEndStream(data: Slice[U8], pos: I64) -> Bool {
+	var p = pos
+	for p < data.Len() && (data[p] == 32u8 || data[p] == 9u8 || data[p] == 13u8 || data[p] == 10u8) {
+		p += 1
+	}
+	MatchAscii(data, p, b"endstream")
+}
+
+fun FindEndStream(data: Slice[U8], start: I64) -> ?I64 {
+	let needle = b"endstream"
+	let nLen = needle.Len()
+	var i = start
+	let limit = data.Len() - nLen
+	for i <= limit {
+		if data[i] == b'e' && MatchAscii(data, i, needle) {
+			var end = i
+			if end > start && data[end - 1] == 10u8 {
+				end -= 1
+				if end > start && data[end - 1] == 13u8 {
+					end -= 1
+				}
+			} else if end > start && data[end - 1] == 13u8 {
+				end -= 1
+			}
+			return .Some(end)
+		}
+		i += 1
+	}
+	.None
+}
+
+fun MatchAscii(data: Slice[U8], pos: I64, needle: Slice[U8]) -> Bool {
+	if pos < 0 || pos + needle.Len() > data.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < needle.Len() {
+		if data[pos + i] != needle[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun DictLookupIdx(obj: PdfObject, key: String) -> I32 {
+	match obj {
+		.Dict(entries) => {
+			var i = entries.Len() - 1
+			for i >= 0 {
+				let e = entries[i]
+				if e.0 == key {
+					return e.1
+				}
+				i -= 1
+			}
+			-1
+		}
+		_ => -1
+	}
+}
+
+fun DictGetIntRaw(arena: PdfArena, obj: PdfObject, key: String) -> ?I64 {
+	let idx = DictLookupIdx(obj, key)
+	if idx < 0 {
+		return .None
+	}
+	match arena.Get(idx) {
+		.Int(v) => .Some(v)
+		_ => .None
+	}
+}
+
+fun DictGetNameRaw(arena: PdfArena, obj: PdfObject, key: String) -> ?String {
+	let idx = DictLookupIdx(obj, key)
+	if idx < 0 {
+		return .None
+	}
+	match arena.Get(idx) {
+		.Name(s) => .Some(s)
+		_ => .None
+	}
+}
+
+fun PdfNumberAsF64(obj: PdfObject) -> ?F64 {
+	match obj {
+		.Int(v) => .Some(v as F64)
+		.Real(f) => .Some(f)
+		_ => .None
+	}
+}
+
+fun PdfNumberAsI64(obj: PdfObject) -> ?I64 {
+	match obj {
+		.Int(v) => .Some(v)
+		.Real(f) => .Some(f as I64)
+		_ => .None
+	}
+}

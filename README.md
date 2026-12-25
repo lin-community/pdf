@@ -1,0 +1,79 @@
+# pdf
+
+Pure-Lin PDF 1.4–2.0 parser, stream filter decoder, and CJK/Latin text and structure extractor (`[pure]`, zero C dependencies, `lin >= 0.21.3`).
+
+[中文文档](README.zh-CN.md)
+
+## Features
+
+- **Document Structure**: Traditional `xref` tables, compressed `/Type /XRef` streams, `/Type /ObjStm` object streams, and incremental `/Prev` update chains (cycle- and depth-guarded).
+- **Flat-Arena Object Model**: Zero recursive value-enum variants (`PdfObject` and `PdfOutlineItem` use flat `I32` arena indices).
+- **6 Stream Filters** (with strict incremental byte budgets):
+  - `FlateDecode` (via `lin-community/gzip` `ZlibDecompressWithLimit`, with PNG Predictors 10–15 and TIFF Predictor 2)
+  - `ASCIIHexDecode`
+  - `ASCII85Decode` (including `z` zero-tuple shortcut and `~>` EOD)
+  - `LZWDecode` (`EarlyChange` 0 and 1)
+  - `RunLengthDecode`
+  - `DCTDecode` (delegated to `lin-community/image` `DecodeJpeg`)
+- **Text & Structure Extraction**:
+  - `ToUnicode` CMap decoding (`begincodespacerange`, `beginbfchar`, `beginbfrange`, UTF-16BE surrogate pairs, CJK + Latin)
+  - Standard-14 `WinAnsiEncoding` & `MacRomanEncoding`
+  - Positioned `TextSpan` runs (`x`, `y`, `width`, `height`, `fontSize`, `fontName`, `pageIndex`)
+  - `/Info` `PdfMetadata`, hierarchical `PdfOutlineItem` bookmarks, and basic AcroForm `PdfFormField` values
+- **Security Budgets (`PdfLimits`)**: Pre-allocation enforcement for `maxInputBytes`, `maxObjects`, `maxPages`, `maxNestDepth`, `maxContentDepth`, `maxStreamBytes`, `maxTotalDecodedBytes`, `maxObjStmObjects`, `maxCmapEntries`, `maxXrefRevisions`, and `maxRefFollowDepth`.
+- **Immutable Concurrent Reads**: Parsed `PdfDocument` values are immutable and safe to share across concurrent `ExtractText`, `Metadata`, `Outlines`, and `FormFields` calls.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/pdf" = ">=0.1.0"
+```
+
+## Quick Start
+
+```lin
+import pdf
+
+pub fun InspectPdf(bytes: Slice[U8]) -> Unit ! pdf.PdfError {
+	let opts = pdf.PdfOptions{
+		limits: pdf.PdfLimits.Default()
+		strictXref: false
+	}
+	let doc = try pdf.PdfDocument.Parse(bytes, opts)
+	Println("PDF " + doc.Version() + ", pages: " + doc.PageCount().ToString())
+	let meta = doc.Metadata()
+	Println("Title: " + meta.title)
+
+	let spans = try doc.ExtractText(0)
+	var i: I64 = 0
+	for i < spans.Len() {
+		let sp = spans[i]
+		Println("(" + sp.x.ToString() + ", " + sp.y.ToString() + ") " + sp.text)
+		i += 1
+	}
+	.Ok(.())
+}
+```
+
+## Known Limitations
+
+- **Encryption (`PdfErrorKind.UnsupportedEncryption`)**: `pdf@0.1.0` does **not** implement RC4 / MD5 / AES-CBC decryption. Any document containing an `/Encrypt` dictionary is cleanly rejected with `PdfErrorKind.UnsupportedEncryption`. R2–R6 decryption is deferred to **`pdf@0.2.0`** (pending upstream `std.crypto` support and dedicated security review).
+- **Page Rasterization (`RenderPageRgba`)**: Software rendering of PDF pages to RGBA8888 (`RenderPageRgba` / `PdfRenderOptions`) is deferred to **`pdf@0.2.0`**. `pdf@0.1.0` intentionally has zero `draw2d` dependency; `PdfRenderedPage` is reserved for future compatibility.
+- **Unsupported Filters & Features**: `JBIG2Decode`, `JPXDecode` (JPEG2000), `CCITTFaxDecode`, PKCS#7/CMS digital signature verification, XFA dynamic forms, JavaScript, complex BiDi shaping, and OCR are not supported.
+- **Write / Edit**: This package is read-only. For write-only PDF 1.4 generation, use `lin-community/pdf-gen`.
+
+## Performance Baselines
+
+Measured serially on idle hardware (`lin bench 0.21.3 | aarch64-macos | samples=5, warmup=50ms, time=200ms`):
+
+| Benchmark | Workload | Median | Throughput | Allocs | Variance |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `BenchPdfParse50Pages` | Parse 50-page compressed PDF | 3.5 ms | 3.9 MB/s | 272.8 KB / 4795 | ±2.3% |
+| `BenchPdfExtractTextCjk` | Extract `TextSpan`s from CJK+EN `ToUnicode` page | 3.3 ms | — | 295.7 KB / 4500 | ±0.9% |
+| `BenchPdfFlatePredictDecode` | Decode 256 KiB `FlateDecode` + PNG Paeth stream | 7.4 ms | 33.6 MB/s | 911.4 KB / 37 | ±2.3% |
+| `BenchPdfRoundtripParseExtract` | Parse + extract multi-page `pdf-gen` fixture | 7.0 ms | 0.9 MB/s | 568.8 KB / 8665 | ±2.9% |
+
+## License
+
+Apache-2.0
