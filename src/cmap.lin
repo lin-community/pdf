@@ -17,7 +17,7 @@ const WIN_ANSI_HIGH: Slice[U32] = [
 	0x00E0u32, 0x00E1u32, 0x00E2u32, 0x00E3u32, 0x00E4u32, 0x00E5u32, 0x00E6u32, 0x00E7u32,
 	0x00E8u32, 0x00E9u32, 0x00EAu32, 0x00EBu32, 0x00ECu32, 0x00EDu32, 0x00EEu32, 0x00EFu32,
 	0x00F0u32, 0x00F1u32, 0x00F2u32, 0x00F3u32, 0x00F4u32, 0x00F5u32, 0x00F6u32, 0x00F7u32,
-	0x00F8u32, 0x00F9u32, 0x00FAu32, 0x00FBu32, 0x00FCu32, 0x00FDu32, 0x00FEu32, 0x00FFu32
+	0x00F8u32, 0x00F9u32, 0x00FAu32, 0x00FBu32, 0x00FCu32, 0x00FDu32, 0x00FEu32, 0x00FFu32,
 ]
 
 // MacRomanEncoding codepoints for byte values 0x80..=0xFF.
@@ -37,7 +37,7 @@ const MAC_ROMAN_HIGH: Slice[U32] = [
 	0x2021u32, 0x00B7u32, 0x201Au32, 0x201Eu32, 0x2030u32, 0x00C2u32, 0x00CAu32, 0x00C1u32,
 	0x00CBu32, 0x00C8u32, 0x00CDu32, 0x00CEu32, 0x00CFu32, 0x00CCu32, 0x00D3u32, 0x00D4u32,
 	0xF8FFu32, 0x00D2u32, 0x00DAu32, 0x00DBu32, 0x00D9u32, 0x0131u32, 0x02C6u32, 0x02DCu32,
-	0x00AFu32, 0x02D8u32, 0x02D9u32, 0x02DAu32, 0x00B8u32, 0x02DDu32, 0x02DBu32, 0x02C7u32
+	0x00AFu32, 0x02D8u32, 0x02D9u32, 0x02DAu32, 0x00B8u32, 0x02DDu32, 0x02DBu32, 0x02C7u32,
 ]
 
 fun AppendUtf8Codepoint(sb: StringBuilder, cp: U32) {
@@ -217,7 +217,7 @@ fun ParseToUnicodeCMap(data: Slice[U8], maxEntries: I64) -> ToUnicodeCMap ! PdfE
 										if count > maxEntries || entries.Len() + count > maxEntries {
 											return .Err(PdfError.New(
 												.LimitExceeded,
-												"ToUnicode CMap bfrange exceeds maxCmapEntries"
+												"ToUnicode CMap bfrange exceeds maxCmapEntries",
 											))
 										}
 										let dstBytes = dstList.AsSlice()
@@ -265,12 +265,12 @@ fun ParseToUnicodeCMap(data: Slice[U8], maxEntries: I64) -> ToUnicodeCMap ! PdfE
 														if entries.Len() >= maxEntries {
 															return .Err(PdfError.New(
 																.LimitExceeded,
-																"ToUnicode CMap exceeds maxCmapEntries"
+																"ToUnicode CMap exceeds maxCmapEntries",
 															))
 														}
 														entries.Set(
 															PackCMapKey(codeLen, c),
-															DecodeUtf16BeBytes(dl.AsSlice())
+															DecodeUtf16BeBytes(dl.AsSlice()),
 														)
 														c += 1
 													}

@@ -33,7 +33,7 @@ fun ParsePdfObject(
 	var cur: PdfCursor,
 	var arena: PdfArena,
 	limits: PdfLimits,
-	depth: I64
+	depth: I64,
 ) -> I32 ! PdfError {
 	if depth > limits.maxNestDepth {
 		return .Err(PdfError.At(.LimitExceeded, "nesting depth exceeds maxNestDepth", -1, cur.pos))
@@ -143,7 +143,7 @@ fun ParseIndirectObjectAt(
 	offset: I64,
 	expectedObjNum: I64,
 	var arena: PdfArena,
-	limits: PdfLimits
+	limits: PdfLimits,
 ) -> I32 ! PdfError {
 	if offset < 0 || offset >= data.Len() {
 		return .Err(PdfError.At(.CorruptXref, "object offset out of range", expectedObjNum, offset))

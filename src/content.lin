@@ -30,7 +30,7 @@ fun MatMul6(a: Array[F64, 6], b: Array[F64, 6]) -> Array[F64, 6] {
 	[
 		a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2],
 		a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4],
-		a[4] * b[1] + a[5] * b[3] + b[5]
+		a[4] * b[1] + a[5] * b[3] + b[5],
 	]
 }
 
@@ -101,7 +101,7 @@ fun ReadContentOperand(
 	tok: PdfToken,
 	var cur: PdfCursor,
 	limits: PdfLimits,
-	depth: I64
+	depth: I64,
 ) -> ContentOperand ! PdfError {
 	match tok.kind {
 		.Int(v) => .Ok(.Num(v as F64))
@@ -171,7 +171,7 @@ fun EmitTextBytes(
 	gs: GraphicsState,
 	var tm: Array[F64, 6],
 	fontMap: Map[String, FontInfo],
-	var out: List[TextSpan]
+	var out: List[TextSpan],
 ) {
 	if raw.Len() == 0 {
 		return
@@ -207,7 +207,7 @@ fun EmitTextBytes(
 fun LoadResourcesFonts(
 	resolver: PdfResolver,
 	resourcesIdx: I32,
-	var budget: DecodeBudget
+	var budget: DecodeBudget,
 ) -> Map[String, FontInfo] ! PdfError {
 	let map: Map[String, FontInfo] = Map.New()
 	if resourcesIdx < 0 {
@@ -245,7 +245,7 @@ fun InterpretContentStream(
 	var budget: DecodeBudget,
 	depth: I64,
 	var activeXObjects: Map[I64, Bool],
-	var out: List[TextSpan]
+	var out: List[TextSpan],
 ) -> Unit ! PdfError {
 	if depth > resolver.limits.maxContentDepth {
 		return .Err(PdfError.New(.LimitExceeded, "content stream recursion exceeds maxContentDepth"))
@@ -288,7 +288,7 @@ fun InterpretContentStream(
 							OperandAsF64(operands[n - 4], 0.0),
 							OperandAsF64(operands[n - 3], 1.0),
 							OperandAsF64(operands[n - 2], 0.0),
-							OperandAsF64(operands[n - 1], 0.0)
+							OperandAsF64(operands[n - 1], 0.0),
 						]
 						gs.ctm = MatMul6(m, gs.ctm)
 					}
@@ -359,7 +359,7 @@ fun InterpretContentStream(
 							OperandAsF64(operands[n - 4], 0.0),
 							OperandAsF64(operands[n - 3], 1.0),
 							OperandAsF64(operands[n - 2], 0.0),
-							OperandAsF64(operands[n - 1], 0.0)
+							OperandAsF64(operands[n - 1], 0.0),
 						]
 						tm = m
 						tlm = m
@@ -426,7 +426,7 @@ fun InterpretContentStream(
 												gs.fontSize,
 												gs.charSpace,
 												gs.wordSpace,
-												gs.horizScale
+												gs.horizScale,
 											)
 											tm = MatMul6([1.0, 0.0, 0.0, 1.0, w, 0.0], tm)
 										}
@@ -478,7 +478,7 @@ fun InterpretContentStream(
 													.CyclicReference,
 													"cyclic Form XObject /Do call detected",
 													xoObjNum,
-													-1
+													-1,
 												))
 												_ => {}
 											}
@@ -488,7 +488,7 @@ fun InterpretContentStream(
 											resolver.arena,
 											xDict,
 											xRaw.AsSlice(),
-											var budget
+											var budget,
 										)
 										var childGs = gs
 										match try resolver.DictGetResolved(xDict, "Matrix") {
@@ -497,28 +497,28 @@ fun InterpretContentStream(
 													let mm: Array[F64, 6] = [
 														OptF64Or(
 															PdfNumberAsF64(try resolver.ResolveObj(me[0])),
-															1.0
+															1.0,
 														),
 														OptF64Or(
 															PdfNumberAsF64(try resolver.ResolveObj(me[1])),
-															0.0
+															0.0,
 														),
 														OptF64Or(
 															PdfNumberAsF64(try resolver.ResolveObj(me[2])),
-															0.0
+															0.0,
 														),
 														OptF64Or(
 															PdfNumberAsF64(try resolver.ResolveObj(me[3])),
-															1.0
+															1.0,
 														),
 														OptF64Or(
 															PdfNumberAsF64(try resolver.ResolveObj(me[4])),
-															0.0
+															0.0,
 														),
 														OptF64Or(
 															PdfNumberAsF64(try resolver.ResolveObj(me[5])),
-															0.0
-														)
+															0.0,
+														),
 													]
 													childGs.ctm = MatMul6(mm, gs.ctm)
 												}
@@ -540,7 +540,7 @@ fun InterpretContentStream(
 											var budget,
 											depth + 1,
 											var activeXObjects,
-											var out
+											var out,
 										)
 										if xoObjNum >= 0 {
 											activeXObjects.Set(xoObjNum, false)

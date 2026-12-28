@@ -122,7 +122,7 @@ def PdfDocument {
 					-1,
 					var pVisited,
 					0,
-					var pages
+					var pages,
 				)
 			}
 		}
@@ -204,7 +204,7 @@ def PdfDocument {
 														pageObjToIdx,
 														0,
 														var fVisited,
-														var formFields
+														var formFields,
 													)
 												}
 											}
@@ -290,7 +290,7 @@ def PdfDocument {
 			var budget,
 			0,
 			var activeXObjects,
-			var out
+			var out,
 		)
 		.Ok(out)
 	}

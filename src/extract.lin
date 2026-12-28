@@ -124,7 +124,7 @@ fun CollectPages(
 	inheritedResNum: I64,
 	var visited: Map[I64, Bool],
 	depth: I64,
-	var out: List[PageInternal]
+	var out: List[PageInternal],
 ) -> Unit ! PdfError {
 	if depth > resolver.limits.maxRefFollowDepth {
 		return .Err(PdfError.At(.LimitExceeded, "page tree depth exceeds limit", nodeObjNum, -1))
@@ -207,7 +207,7 @@ fun CollectPages(
 							resNum,
 							var visited,
 							depth + 1,
-							var out
+							var out,
 						)
 					}
 					i += 1
@@ -308,7 +308,7 @@ fun CollectOutlines(
 	depth: I32,
 	pageObjToIdx: Map[I64, I64],
 	var visited: Map[I64, Bool],
-	var out: List[PdfOutlineItem]
+	var out: List[PdfOutlineItem],
 ) -> List[I32] {
 	let siblings: List[I32] = []
 	if depth as I64 > resolver.limits.maxRefFollowDepth || out.Len() >= 10000 {
@@ -408,7 +408,7 @@ fun CollectFormFields(
 	pageObjToIdx: Map[I64, I64],
 	depth: I64,
 	var visited: Map[I64, Bool],
-	var out: List[PdfFormField]
+	var out: List[PdfFormField],
 ) {
 	if depth > resolver.limits.maxRefFollowDepth || out.Len() >= 10000 {
 		return
@@ -486,7 +486,7 @@ fun CollectFormFields(
 											pageObjToIdx,
 											depth + 1,
 											var visited,
-											var out
+											var out,
 										)
 									}
 								}

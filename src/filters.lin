@@ -15,7 +15,7 @@ fun DecodeFilterStream(
 	filterName: String,
 	raw: Slice[U8],
 	parms: DecodeParms,
-	var budget: DecodeBudget
+	var budget: DecodeBudget,
 ) -> List[U8] ! PdfError {
 	let rem = budget.Remaining()
 	if rem <= 0 {

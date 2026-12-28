@@ -238,7 +238,7 @@ fun TestXRefStreamAndObjStmPdf20(t: ^testing.Test) {
 	T_AppendStr(out, "4 0 obj\n")
 	let s4 = T_StreamObj(
 		"/Type /ObjStm /N 2 /First " + objStmFirst.ToString() + " /Filter /FlateDecode",
-		objStmComp.AsSlice()
+		objStmComp.AsSlice(),
 	)
 	out.AppendSlice(s4.AsSlice())
 	T_AppendStr(out, "\nendobj\n")
@@ -248,7 +248,7 @@ fun TestXRefStreamAndObjStmPdf20(t: ^testing.Test) {
 	let xrefRaw: List[U8] = [
 		0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 4u8, 0u8, 2u8, 0u8, 4u8, 1u8, 1u8, ((off3 >> 8) & 0xFF) as U8,
 		(off3 & 0xFF) as U8, 0u8, 1u8, ((off4 >> 8) & 0xFF) as U8, (off4 & 0xFF) as U8, 0u8, 1u8,
-		((off5 >> 8) & 0xFF) as U8, (off5 & 0xFF) as U8, 0u8
+		((off5 >> 8) & 0xFF) as U8, (off5 & 0xFF) as U8, 0u8,
 	]
 	// 0: free
 	// 1: compressed in objStm 4 idx 0
@@ -352,14 +352,14 @@ fun TestAllSixStreamFiltersAndPredictors(t: ^testing.Test) {
 	// 5. FlateDecode + PNG Up/Paeth Predictor differential check
 	let pngRows: List[U8] = [
 		0u8, 10u8, 20u8, 30u8, 40u8, 1u8, 5u8, 251u8, 1u8, 2u8, 2u8, 1u8, 2u8, 3u8, 4u8, 4u8, 2u8,
-		254u8, 1u8, 3u8
+		254u8, 1u8, 3u8,
 	]
 	let pngComp = gzip.ZlibCompress(pngRows)
 	let predOut = match DecodeFilterStream(
 		"FlateDecode",
 		pngComp.AsSlice(),
 		DecodeParms{ predictor: 12; colors: 1; columns: 4 },
-		var budget
+		var budget,
 	) {
 		.Ok(b) => b
 		.Err(e) => {
@@ -385,7 +385,7 @@ fun TestAllSixStreamFiltersAndPredictors(t: ^testing.Test) {
 		"FlateDecode",
 		tiffComp.AsSlice(),
 		DecodeParms{ predictor: 2; colors: 1; columns: 4 },
-		var budget
+		var budget,
 	) {
 		.Ok(b) => b
 		.Err(e) => {
@@ -439,7 +439,7 @@ fun TestToUnicodeCMapSurrogatePairsAndDifferential(t: ^testing.Test) {
 		}
 	}
 	let raw: List[U8] = [
-		0u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8, 0x10u8, 0u8, 0x11u8, 0u8, 0x12u8, 0u8, 0x13u8
+		0u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8, 0x10u8, 0u8, 0x11u8, 0u8, 0x12u8, 0u8, 0x13u8,
 	]
 	let text = DecodeBytesWithCMap(cmap, raw.AsSlice())
 	t.Equal(text, "中文😀ABCD", "CMap CJK + surrogate pair + bfrange")

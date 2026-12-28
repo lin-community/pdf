@@ -11,12 +11,12 @@ fun BenchPdfParse50Pages(b: ^testing.Bench) {
 	let slice = pdf.AsSlice()
 	let opts = PdfOptions{}
 	b.SetBytes(pdf.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match PdfDocument.Parse(slice, opts) {
 			.Ok(doc) => b.Keep(doc.PageCount())
 			.Err(_) => panic "BenchPdfParse50Pages failed"
 		}
-	})
+	}
 }
 
 @Bench
@@ -26,12 +26,12 @@ fun BenchPdfExtractTextCjk(b: ^testing.Bench) {
 		.Ok(d) => d
 		.Err(_) => panic "BenchPdfExtractTextCjk parse failed"
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		match doc.ExtractText(0) {
 			.Ok(spans) => b.Keep(spans.Len())
 			.Err(_) => panic "BenchPdfExtractTextCjk extract failed"
 		}
-	})
+	}
 }
 
 @Bench
@@ -53,13 +53,13 @@ fun BenchPdfFlatePredictDecode(b: ^testing.Bench) {
 	let slice = comp.AsSlice()
 	let parms = DecodeParms{ predictor: 15; colors: 1; columns: rowBytes }
 	b.SetBytes(rows * rowBytes)
-	b.Iter(() => {
+	b.Iter { =>
 		var budget = DecodeBudget.New(PdfLimits.Default())
 		match DecodeFilterStream("FlateDecode", slice, parms, var budget) {
 			.Ok(out) => b.Keep(out.Len())
 			.Err(_) => panic "BenchPdfFlatePredictDecode failed"
 		}
-	})
+	}
 }
 
 @Bench
@@ -68,7 +68,7 @@ fun BenchPdfRoundtripParseExtract(b: ^testing.Bench) {
 	let slice = raw.AsSlice()
 	let opts = PdfOptions{}
 	b.SetBytes(raw.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match PdfDocument.Parse(slice, opts) {
 			.Ok(doc) => {
 				var total: I64 = 0
@@ -86,5 +86,5 @@ fun BenchPdfRoundtripParseExtract(b: ^testing.Bench) {
 			}
 			.Err(_) => panic "BenchPdfRoundtripParseExtract parse failed"
 		}
-	})
+	}
 }
