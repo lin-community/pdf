@@ -1,5 +1,6 @@
 //! PDF stream filter decoders and PNG/TIFF predictor reversal with strict byte budgets.
 
+import core.mem
 import gzip
 import image
 
@@ -448,44 +449,105 @@ fun ApplyPngPredictor(data: Slice[U8], rowBytes: I64, bpp: I64, maxOut: I64) -> 
 	if numRows > 0 && numRows > maxOut / rowBytes {
 		return .Err(PdfError.New(.LimitExceeded, "PNG predictor output exceeds limit"))
 	}
-	let out = List[U8].WithCapacity(numRows * rowBytes)
-	var r: I64 = 0
-	for r < numRows {
-		let srcBase = r * stride
-		let filterType = data[srcBase] as I64
-		let dstBase = r * rowBytes
-		let prevBase = dstBase - rowBytes
-		var x: I64 = 0
-		for x < rowBytes {
-			let rawByte = data[srcBase + 1 + x] as I64
-			let left = if x >= bpp {
-				out[dstBase + x - bpp] as I64
-			} else {
-				0
+	let totalOut = numRows * rowBytes
+	let out = List[U8].WithCapacity(totalOut)
+	if totalOut == 0 {
+		return .Ok(out)
+	}
+	// SAFETY: `numRows <= maxOut / rowBytes` prevents overflow; every byte in `out[0..totalOut)`
+	// is written before returning `.Ok(out)`.
+	unsafe out.SetLen(totalOut)
+	var badFilter: I64 = -1
+	fixed (data, out) {
+		// SAFETY: `data` has >= `numRows * (rowBytes + 1)` bytes and `out` has `numRows * rowBytes` bytes.
+		unsafe {
+			let sp = data.AsPtr()
+			let dp = out.AsPtr()
+			var r: I64 = 0
+			for r < numRows {
+				let srcRow = sp + r * stride + 1
+				let filterType = *(srcRow - 1) as I64
+				let dstRow = dp + r * rowBytes
+				if filterType == 0 {
+					mem.Copy(dstRow, srcRow, rowBytes)
+				} else if filterType == 1 {
+					let head = if bpp < rowBytes { bpp } else { rowBytes }
+					mem.Copy(dstRow, srcRow, head)
+					var x = head
+					for x < rowBytes {
+						*(dstRow + x) = (*(srcRow + x) as I64 + *(dstRow + x - bpp) as I64 & 0xFF) as U8
+						x += 1
+					}
+				} else if filterType == 2 {
+					if r > 0 {
+						let prevRow = dp + (r - 1) * rowBytes
+						var x: I64 = 0
+						for x < rowBytes {
+							*(dstRow + x) = (*(srcRow + x) as I64 + *(prevRow + x) as I64 & 0xFF) as U8
+							x += 1
+						}
+					} else {
+						mem.Copy(dstRow, srcRow, rowBytes)
+					}
+				} else if filterType == 3 {
+					let head = if bpp < rowBytes { bpp } else { rowBytes }
+					if r > 0 {
+						let prevRow = dp + (r - 1) * rowBytes
+						var x: I64 = 0
+						for x < head {
+							*(dstRow + x) = (*(srcRow + x) as I64 + ((*(prevRow + x) as I64) >> 1) & 0xFF) as U8
+							x += 1
+						}
+						for x < rowBytes {
+							let left = *(dstRow + x - bpp) as I64
+							let up = *(prevRow + x) as I64
+							*(dstRow + x) = (*(srcRow + x) as I64 + ((left + up) >> 1) & 0xFF) as U8
+							x += 1
+						}
+					} else {
+						mem.Copy(dstRow, srcRow, head)
+						var x = head
+						for x < rowBytes {
+							let left = *(dstRow + x - bpp) as I64
+							*(dstRow + x) = (*(srcRow + x) as I64 + (left >> 1) & 0xFF) as U8
+							x += 1
+						}
+					}
+				} else if filterType == 4 {
+					let head = if bpp < rowBytes { bpp } else { rowBytes }
+					if r > 0 {
+						let prevRow = dp + (r - 1) * rowBytes
+						var x: I64 = 0
+						for x < head {
+							*(dstRow + x) = (*(srcRow + x) as I64 + *(prevRow + x) as I64 & 0xFF) as U8
+							x += 1
+						}
+						for x < rowBytes {
+							let left = *(dstRow + x - bpp) as I64
+							let up = *(prevRow + x) as I64
+							let upLeft = *(prevRow + x - bpp) as I64
+							*(dstRow + x) = (*(srcRow + x) as I64 + PaethPredictor(left, up, upLeft) & 0xFF) as U8
+							x += 1
+						}
+					} else {
+						mem.Copy(dstRow, srcRow, head)
+						var x = head
+						for x < rowBytes {
+							let left = *(dstRow + x - bpp) as I64
+							*(dstRow + x) = (*(srcRow + x) as I64 + left & 0xFF) as U8
+							x += 1
+						}
+					}
+				} else {
+					badFilter = filterType
+					break
+				}
+				r += 1
 			}
-			let up = if r > 0 { out[prevBase + x] as I64 } else { 0 }
-			let upLeft = if r > 0 && x >= bpp {
-				out[prevBase + x - bpp] as I64
-			} else {
-				0
-			}
-			let recon = if filterType == 0 {
-				rawByte
-			} else if filterType == 1 {
-				rawByte + left & 0xFF
-			} else if filterType == 2 {
-				rawByte + up & 0xFF
-			} else if filterType == 3 {
-				rawByte + ((left + up) >> 1) & 0xFF
-			} else if filterType == 4 {
-				rawByte + PaethPredictor(left, up, upLeft) & 0xFF
-			} else {
-				return .Err(PdfError.New(.CorruptStream, "invalid PNG predictor filter byte: " + filterType.ToString()))
-			}
-			out.Push(recon as U8)
-			x += 1
 		}
-		r += 1
+	}
+	if badFilter >= 0 {
+		return .Err(PdfError.New(.CorruptStream, "invalid PNG predictor filter byte: " + badFilter.ToString()))
 	}
 	.Ok(out)
 }
