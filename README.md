@@ -1,8 +1,8 @@
 # pdf
 
-Pure-Lin PDF 1.4–2.0 parser, stream filter decoder, and CJK/Latin text and structure extractor (`[pure]`, zero C dependencies, `lin >= 0.21.3`).
+English | [简体中文](README.zh-CN.md)
 
-[中文文档](README.zh-CN.md)
+Pure-Lin PDF 1.4–2.0 parser, stream filter decoder, Standard Security Handler decryptor (R2/R3 RC4, R4 AES-128-CBC), RGBA software page rasterizer, and CJK/Latin text and structure extractor (`[pure]`, zero C dependencies, `lin >= 0.22.0`).
 
 ## Features
 
@@ -21,13 +21,20 @@ Pure-Lin PDF 1.4–2.0 parser, stream filter decoder, and CJK/Latin text and str
   - Positioned `TextSpan` runs (`x`, `y`, `width`, `height`, `fontSize`, `fontName`, `pageIndex`)
   - `/Info` `PdfMetadata`, hierarchical `PdfOutlineItem` bookmarks, and basic AcroForm `PdfFormField` values
 - **Security Budgets (`PdfLimits`)**: Pre-allocation enforcement for `maxInputBytes`, `maxObjects`, `maxPages`, `maxNestDepth`, `maxContentDepth`, `maxStreamBytes`, `maxTotalDecodedBytes`, `maxObjStmObjects`, `maxCmapEntries`, `maxXrefRevisions`, and `maxRefFollowDepth`.
-- **Immutable Concurrent Reads**: Parsed `PdfDocument` values are immutable and safe to share across concurrent `ExtractText`, `Metadata`, `Outlines`, and `FormFields` calls.
+- **Standard Security Handler Decryption (`src/encrypt.lin`)**: `ParseWithPassword` supports R2/R3 RC4 and R4 AES-128-CBC decryption (`PdfDecryptContext`, `ComputeFileEncryptionKey`, `ComputeUserHash`, `AuthenticateUserPassword`, `DeriveObjectKey`, `DecryptPdfObjectBytes`, `DecryptArenaObject`).
+- **Software Page Rasterization (`src/render.lin`)**: `RenderPageRgba(pageIndex, dpi)` and `RenderPageRgbaWithOptions(pageIndex, dpi, opts)` render PDF pages to RGBA8888 software buffers.
+- **Immutable Concurrent Reads**: Parsed `PdfDocument` values are immutable and safe to share across concurrent `ExtractText`, `RenderPageRgba`, `Metadata`, `Outlines`, and `FormFields` calls.
+
+## Requirements
+
+- **Lin**: `>= 0.22.0`
+- **Dependencies**: `"lin-community/gzip" = ">=0.3.0"`, `"lin-community/image" = ">=0.2.3"`, `"lin-community/font" = ">=0.1.5"`
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/pdf" = ">=0.1.0"
+"lin-community/pdf" = "0.1.1"
 ```
 
 ## Quick Start
@@ -58,14 +65,14 @@ pub fun InspectPdf(bytes: Slice[U8]) -> Unit ! pdf.PdfError {
 
 ## Known Limitations
 
-- **Encryption (`PdfErrorKind.UnsupportedEncryption`)**: `pdf@0.1.0` does **not** implement RC4 / MD5 / AES-CBC decryption. Any document containing an `/Encrypt` dictionary is cleanly rejected with `PdfErrorKind.UnsupportedEncryption`. R2–R6 decryption is deferred to **`pdf@0.2.0`** (pending upstream `std.crypto` support and dedicated security review).
-- **Page Rasterization (`RenderPageRgba`)**: Software rendering of PDF pages to RGBA8888 (`RenderPageRgba` / `PdfRenderOptions`) is deferred to **`pdf@0.2.0`**. `pdf@0.1.0` intentionally has zero `draw2d` dependency; `PdfRenderedPage` is reserved for future compatibility.
+- **Encryption Scope**: R2/R3 RC4 and R4 AES-128-CBC decryption are implemented via `ParseWithPassword`; newer R5/R6 AES-256 revisions remain unsupported and return `PdfErrorKind.UnsupportedEncryption`.
+- **Page Rasterization Scope**: `RenderPageRgba` / `RenderPageRgbaWithOptions` provide a pure-Lin software RGBA rasterizer covering basic page rendering; complex transparency groups, shadings, and advanced font programs are simplified.
 - **Unsupported Filters & Features**: `JBIG2Decode`, `JPXDecode` (JPEG2000), `CCITTFaxDecode`, PKCS#7/CMS digital signature verification, XFA dynamic forms, JavaScript, complex BiDi shaping, and OCR are not supported.
 - **Write / Edit**: This package is read-only. For write-only PDF 1.4 generation, use `lin-community/pdf-gen`.
 
 ## Performance Baselines
 
-Measured serially on idle hardware (`lin bench 0.21.3 | aarch64-macos | samples=5, warmup=50ms, time=200ms`):
+Historical serial baseline (`lin bench 0.21.3 | aarch64-macos | samples=5, warmup=50ms, time=200ms`):
 
 | Benchmark | Workload | Median | Throughput | Allocs | Variance |
 | :--- | :--- | :---: | :---: | :---: | :---: |

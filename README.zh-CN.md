@@ -1,8 +1,8 @@
 # pdf
 
-纯 Lin 实现的 PDF 1.4–2.0 解析器、流滤镜解码器与中英文文本/结构提取库（`[pure]`，零 C 依赖，`lin >= 0.21.3`）。
+[English](README.md) | 简体中文
 
-[English README](README.md)
+纯 Lin 实现的 PDF 1.4–2.0 解析器、流滤镜解码器、标准安全处理器解密器（R2/R3 RC4、R4 AES-128-CBC）、RGBA 软件页面光栅化器与中英文文本/结构提取库（`[pure]`，零 C 依赖，`lin >= 0.22.0`）。
 
 ## 核心特性
 
@@ -21,13 +21,20 @@
   - 带坐标、字号、字体名与页码的 `TextSpan` 列表
   - `/Info` `PdfMetadata` 元数据、层级书签 `PdfOutlineItem` 与基础 AcroForm `PdfFormField`
 - **分配前安全预算（`PdfLimits`）**：严格执行 `maxInputBytes`、`maxObjects`、`maxPages`、`maxNestDepth`、`maxContentDepth`、`maxStreamBytes`、`maxTotalDecodedBytes`、`maxObjStmObjects`、`maxCmapEntries`、`maxXrefRevisions` 与 `maxRefFollowDepth`。
-- **只读并发安全**：解析完成的 `PdfDocument` 不可变，可安全跨多协程并发调用 `ExtractText`、`Metadata`、`Outlines` 与 `FormFields`。
+- **标准安全处理器解密（`src/encrypt.lin`）**：`ParseWithPassword` 支持 R2/R3 RC4 与 R4 AES-128-CBC 解密（`PdfDecryptContext`、`ComputeFileEncryptionKey`、`ComputeUserHash`、`AuthenticateUserPassword`、`DeriveObjectKey`、`DecryptPdfObjectBytes`、`DecryptArenaObject`）。
+- **软件页面光栅化（`src/render.lin`）**：`RenderPageRgba(pageIndex, dpi)` 与 `RenderPageRgbaWithOptions(pageIndex, dpi, opts)` 将 PDF 页面渲染为 RGBA8888 软件缓冲。
+- **只读并发安全**：解析完成的 `PdfDocument` 不可变，可安全跨多协程并发调用 `ExtractText`、`RenderPageRgba`、`Metadata`、`Outlines` 与 `FormFields`。
+
+## 环境要求
+
+- **Lin**：`>= 0.22.0`
+- **依赖**：`"lin-community/gzip" = ">=0.3.0"`、`"lin-community/image" = ">=0.2.3"`、`"lin-community/font" = ">=0.1.5"`
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/pdf" = ">=0.1.0"
+"lin-community/pdf" = "0.1.1"
 ```
 
 ## 快速开始
@@ -58,14 +65,14 @@ pub fun InspectPdf(bytes: Slice[U8]) -> Unit ! pdf.PdfError {
 
 ## 已知限制（Known Limitations）
 
-- **加密文档（`PdfErrorKind.UnsupportedEncryption`）**：`pdf@0.1.0` **不内置** RC4 / MD5 / AES-CBC 解密。凡包含 `/Encrypt` 字典的文档均安全返回 `PdfErrorKind.UnsupportedEncryption`。R2–R6 标准解密已划入 **`pdf@0.2.0`**（待上游 `std.crypto` 支持并经专项安全审计后落地）。
-- **页面光栅化（`RenderPageRgba`）**：页面软件光栅化渲染（`RenderPageRgba` / `PdfRenderOptions`）已划入 **`pdf@0.2.0`**。`pdf@0.1.0` 保持零 `draw2d` 依赖，仅保留 `PdfRenderedPage` 占位结构供后续版本衔接。
+- **加密范围**：已通过 `ParseWithPassword` 支持 R2/R3 RC4 与 R4 AES-128-CBC 解密；更新的 R5/R6 AES-256 修订版暂不支持，返回 `PdfErrorKind.UnsupportedEncryption`。
+- **页面光栅化范围**：`RenderPageRgba` / `RenderPageRgbaWithOptions` 提供纯 Lin 软件 RGBA 光栅化渲染；复杂透明组、渐变着色与高级字体程序会做简化处理。
 - **暂不支持的滤镜与特性**：不支持 `JBIG2Decode`、`JPXDecode`（JPEG2000）、`CCITTFaxDecode`、PKCS#7/CMS 数字签名验签、XFA 动态表单、内嵌 JS、复杂 BiDi 排版与 OCR。
 - **只读定位**：本包仅负责解析与提取；如需只写生成 PDF 1.4 文档，请搭配 `lin-community/pdf-gen`。
 
 ## 性能基线（Performance Baselines）
 
-空闲机器串行实测结果（`lin bench 0.21.3 | aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
+历史单队列串行基线（`lin bench 0.21.3 | aarch64-macos | samples=5, warmup=50ms, time=200ms`）：
 
 | 基准项 | 负载描述 | 中位耗时 | 吞吐 | 分配 | 波动 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
