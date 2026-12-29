@@ -42,37 +42,34 @@ fun ParsePdfObject(
 	match tok.kind {
 		.Eof => return .Err(PdfError.At(.Truncated, "unexpected EOF while parsing PDF object", -1, tok.start))
 		.Int(v) => {
-			// Check for indirect reference: `<int> <nonneg-int> R`
+			// Check for indirect reference: `<int> <nonneg-int> R` without speculative lexing when next byte isn't a digit.
 			if v >= 0 {
-				let save = cur
 				var look = cur
-				match look.NextToken(data, limits.maxStreamBytes) {
-					.Ok(t2) => {
-						match t2.kind {
-							.Int(gen) => {
-								if gen >= 0 {
-									match look.NextToken(data, limits.maxStreamBytes) {
-										.Ok(t3) => {
-											match t3.kind {
-												.Word(w) => {
-													if w == "R" {
-														cur = look
-														return arena.Push(.Ref(v, gen))
-													}
-												}
-												_ => {}
-											}
-										}
-										.Err(_) => {}
-									}
-								}
-							}
-							_ => {}
+				look.SkipWsAndComments(data)
+				if look.pos < look.end && IsAsciiDigit(data[look.pos]) {
+					var gen: I64 = 0
+					var overflow = false
+					var gp = look.pos
+					for gp < look.end && IsAsciiDigit(data[gp]) {
+						let d = (data[gp] - b'0') as I64
+						if gen > (9223372036854775807 - d) / 10 {
+							overflow = true
+						} else {
+							gen = gen * 10 + d
+						}
+						gp += 1
+					}
+					if !overflow && (gp >= look.end || IsPdfStop(data[gp])) {
+						look.pos = gp
+						look.SkipWsAndComments(data)
+						if look.pos < look.end && data[look.pos] == b'R' &&
+								(look.pos + 1 >= look.end || IsPdfStop(data[look.pos + 1])) {
+							look.pos += 1
+							cur = look
+							return arena.Push(.Ref(v, gen))
 						}
 					}
-					.Err(_) => {}
 				}
-				cur = save
 			}
 			arena.Push(.Int(v))
 		}
@@ -97,18 +94,16 @@ fun ParsePdfObject(
 			}
 			let elems: List[I32] = []
 			for true {
-				let peek = try cur.PeekToken(data, limits.maxStreamBytes)
-				match peek.kind {
-					.ArrayEnd => {
-						_ = try cur.NextToken(data, limits.maxStreamBytes)
-						break
-					}
-					.Eof => return .Err(PdfError.At(.Truncated, "unterminated array", -1, tok.start))
-					_ => {
-						let child = try ParsePdfObject(data, var cur, var arena, limits, nextDepth)
-						elems.Push(child)
-					}
+				cur.SkipWsAndComments(data)
+				if cur.pos >= cur.end {
+					return .Err(PdfError.At(.Truncated, "unterminated array", -1, tok.start))
 				}
+				if data[cur.pos] == b']' {
+					cur.pos += 1
+					break
+				}
+				let child = try ParsePdfObject(data, var cur, var arena, limits, nextDepth)
+				elems.Push(child)
 			}
 			arena.Push(.Array(elems))
 		}
@@ -169,59 +164,50 @@ fun ParseIndirectObjectAt(
 		_ => return .Err(PdfError.At(.InvalidFormat, "expected 'obj' keyword", objNum, tKw.start))
 	}
 	let valIdx = try ParsePdfObject(data, var cur, var arena, limits, 0)
-	let afterObj = cur.PeekToken(data, limits.maxStreamBytes)
-	match afterObj {
-		.Ok(tok) => {
-			match tok.kind {
-				.Word(w) => {
-					if w == "stream" {
-						_ = try cur.NextToken(data, limits.maxStreamBytes)
-						cur.SkipLineEol(data)
-						let streamStart = cur.pos
-						let dictObj = arena.Get(valIdx)
-						var rawLen: I64 = -1
-						match DictGetIntRaw(arena, dictObj, "Length") {
-							.Some(lv) => {
-								if lv < 0 {
-									return .Err(PdfError.At(.CorruptStream, "negative stream /Length", objNum, streamStart))
-								}
-								rawLen = lv
-							}
-							.None => {}
-						}
-						var streamEnd: I64 = -1
-						if rawLen >= 0 && rawLen <= data.Len() - streamStart {
-							let candEnd = streamStart + rawLen
-							if LooksLikeEndStream(data, candEnd) {
-								streamEnd = candEnd
-							}
-						}
-						if streamEnd < 0 {
-							match FindEndStream(data, streamStart) {
-								.Some(found) => {
-									streamEnd = found
-								}
-								.None => return .Err(PdfError.At(.Truncated, "missing 'endstream' marker", objNum, streamStart))
-							}
-						}
-						if streamEnd < streamStart {
-							streamEnd = streamStart
-						}
-						let byteLen = streamEnd - streamStart
-						if byteLen > limits.maxInputBytes {
-							return .Err(PdfError.At(.LimitExceeded, "raw stream length exceeds maxInputBytes", objNum, streamStart))
-						}
-						let rawBytes = List[U8].WithCapacity(byteLen)
-						if byteLen > 0 {
-							rawBytes.AppendSlice(data[streamStart..streamEnd])
-						}
-						return arena.Push(.Stream(valIdx, rawBytes))
-					}
+	cur.SkipWsAndComments(data)
+	if cur.pos + 6 <= cur.end && MatchAscii(data, cur.pos, b"stream") &&
+			(cur.pos + 6 == cur.end || IsPdfStop(data[cur.pos + 6])) {
+		cur.pos += 6
+		cur.SkipLineEol(data)
+		let streamStart = cur.pos
+		let dictObj = arena.Get(valIdx)
+		var rawLen: I64 = -1
+		match DictGetIntRaw(arena, dictObj, "Length") {
+			.Some(lv) => {
+				if lv < 0 {
+					return .Err(PdfError.At(.CorruptStream, "negative stream /Length", objNum, streamStart))
 				}
-				_ => {}
+				rawLen = lv
+			}
+			.None => {}
+		}
+		var streamEnd: I64 = -1
+		if rawLen >= 0 && rawLen <= data.Len() - streamStart {
+			let candEnd = streamStart + rawLen
+			if LooksLikeEndStream(data, candEnd) {
+				streamEnd = candEnd
 			}
 		}
-		.Err(_) => {}
+		if streamEnd < 0 {
+			match FindEndStream(data, streamStart) {
+				.Some(found) => {
+					streamEnd = found
+				}
+				.None => return .Err(PdfError.At(.Truncated, "missing 'endstream' marker", objNum, streamStart))
+			}
+		}
+		if streamEnd < streamStart {
+			streamEnd = streamStart
+		}
+		let byteLen = streamEnd - streamStart
+		if byteLen > limits.maxInputBytes {
+			return .Err(PdfError.At(.LimitExceeded, "raw stream length exceeds maxInputBytes", objNum, streamStart))
+		}
+		let rawBytes = List[U8].WithCapacity(byteLen)
+		if byteLen > 0 {
+			rawBytes.AppendSlice(data[streamStart..streamEnd])
+		}
+		return arena.Push(.Stream(valIdx, rawBytes))
 	}
 	.Ok(valIdx)
 }
@@ -240,8 +226,12 @@ fun FindEndStream(data: Slice[U8], start: I64) -> ?I64 {
 	var i = start
 	let limit = data.Len() - nLen
 	for i <= limit {
-		if data[i] == b'e' && MatchAscii(data, i, needle) {
-			var end = i
+		let cand = FindByteInSlice(data, i, b'e')
+		if cand < 0 || cand > limit {
+			break
+		}
+		if MatchAscii(data, cand, needle) {
+			var end = cand
 			if end > start && data[end - 1] == 10u8 {
 				end -= 1
 				if end > start && data[end - 1] == 13u8 {
@@ -252,7 +242,7 @@ fun FindEndStream(data: Slice[U8], start: I64) -> ?I64 {
 			}
 			return .Some(end)
 		}
-		i += 1
+		i = cand + 1
 	}
 	.None
 }

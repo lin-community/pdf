@@ -1,6 +1,7 @@
 //! PDF stream filter decoders and PNG/TIFF predictor reversal with strict byte budgets.
 
 import core.mem
+import core.simd as simd
 import gzip
 import image
 
@@ -95,32 +96,35 @@ fun DecodeFilterStream(
 }
 
 fun DecodeAsciiHex(raw: Slice[U8], maxOut: I64) -> List[U8] ! PdfError {
-	let out: List[U8] = []
+	let est = (raw.Len() + 1) >> 1
+	let initCap = if est > maxOut { maxOut } else { est }
+	let out = List[U8].WithCapacity(if initCap > 65536 { 65536 } else { initCap })
 	var haveHi = false
 	var hi: I64 = 0
 	var i: I64 = 0
-	for i < raw.Len() {
+	let n = raw.Len()
+	for i < n {
 		let b = raw[i]
 		i += 1
 		if b == b'>' {
 			break
 		}
-		if IsPdfWhitespace(b) {
-			continue
-		}
 		let v = HexVal(b)
-		if v < 0 {
-			return .Err(PdfError.New(.CorruptStream, "invalid hex digit in ASCIIHexDecode"))
-		}
-		if !haveHi {
-			hi = v
-			haveHi = true
-		} else {
-			if out.Len() >= maxOut {
-				return .Err(PdfError.New(.LimitExceeded, "ASCIIHexDecode exceeded stream limit"))
+		if v >= 0 {
+			if !haveHi {
+				hi = v
+				haveHi = true
+			} else {
+				if out.Len() >= maxOut {
+					return .Err(PdfError.New(.LimitExceeded, "ASCIIHexDecode exceeded stream limit"))
+				}
+				out.Push(((hi << 4) | v) as U8)
+				haveHi = false
 			}
-			out.Push(((hi << 4) | v) as U8)
-			haveHi = false
+		} else if IsPdfWhitespace(b) {
+			continue
+		} else {
+			return .Err(PdfError.New(.CorruptStream, "invalid hex digit in ASCIIHexDecode"))
 		}
 	}
 	if haveHi {
@@ -366,17 +370,36 @@ fun DecodeLzw(raw: Slice[U8], earlyChange: Bool, maxOut: I64) -> List[U8] ! PdfE
 	.Ok(out)
 }
 
-fun PaethPredictor(a: I64, b: I64, c: I64) -> I64 {
-	let p = a + b - c
-	let pa = if p >= a { p - a } else { a - p }
-	let pb = if p >= b { p - b } else { b - p }
-	let pc = if p >= c { p - c } else { c - p }
-	if pa <= pb && pa <= pc {
-		a
-	} else if pb <= pc {
-		b
-	} else {
-		c
+/// `@NoGC` tight PNG Paeth row unfilter (dedicated loop avoids register spill in main filter switch).
+// SAFETY: Caller guarantees `srcRow`, `prevRow`, and `dstRow` have at least `rowBytes` readable/writable bytes and `bpp >= 1`.
+@NoGC
+unsafe fun UnfilterPngPaethRow(srcRow: *U8, prevRow: *U8, dstRow: *U8, rowBytes: I64, bpp: I64) {
+	let head = if bpp < rowBytes { bpp } else { rowBytes }
+	// SAFETY: Caller guarantees pointers cover `[0..rowBytes)` and `0 <= head <= rowBytes`.
+	unsafe {
+		var x: I64 = 0
+		for x < head {
+			*(dstRow + x) = (*(srcRow + x) + *(prevRow + x)) as U8
+			x += 1
+		}
+		for x < rowBytes {
+			let a = *(dstRow + x - bpp) as I64
+			let b = *(prevRow + x) as I64
+			let c = *(prevRow + x - bpp) as I64
+			let p = a + b - c
+			let pa = if p >= a { p - a } else { a - p }
+			let pb = if p >= b { p - b } else { b - p }
+			let pc = if p >= c { p - c } else { c - p }
+			let pred = if pa <= pb && pa <= pc {
+				a
+			} else if pb <= pc {
+				b
+			} else {
+				c
+			}
+			*(dstRow + x) = (*(srcRow + x) as I64 + pred & 0xFF) as U8
+			x += 1
+		}
 	}
 }
 
@@ -482,8 +505,13 @@ fun ApplyPngPredictor(data: Slice[U8], rowBytes: I64, bpp: I64, maxOut: I64) -> 
 					if r > 0 {
 						let prevRow = dp + (r - 1) * rowBytes
 						var x: I64 = 0
+						for rowBytes - x >= 16 {
+							let v = simd.U8x16.Load(srcRow + x).Add(simd.U8x16.Load(prevRow + x))
+							v.Store(dstRow + x)
+							x += 16
+						}
 						for x < rowBytes {
-							*(dstRow + x) = (*(srcRow + x) as I64 + *(prevRow + x) as I64 & 0xFF) as U8
+							*(dstRow + x) = (*(srcRow + x) + *(prevRow + x)) as U8
 							x += 1
 						}
 					} else {
@@ -514,27 +542,15 @@ fun ApplyPngPredictor(data: Slice[U8], rowBytes: I64, bpp: I64, maxOut: I64) -> 
 						}
 					}
 				} else if filterType == 4 {
-					let head = if bpp < rowBytes { bpp } else { rowBytes }
 					if r > 0 {
 						let prevRow = dp + (r - 1) * rowBytes
-						var x: I64 = 0
-						for x < head {
-							*(dstRow + x) = (*(srcRow + x) as I64 + *(prevRow + x) as I64 & 0xFF) as U8
-							x += 1
-						}
-						for x < rowBytes {
-							let left = *(dstRow + x - bpp) as I64
-							let up = *(prevRow + x) as I64
-							let upLeft = *(prevRow + x - bpp) as I64
-							*(dstRow + x) = (*(srcRow + x) as I64 + PaethPredictor(left, up, upLeft) & 0xFF) as U8
-							x += 1
-						}
+						UnfilterPngPaethRow(srcRow, prevRow, dstRow, rowBytes, bpp)
 					} else {
+						let head = if bpp < rowBytes { bpp } else { rowBytes }
 						mem.Copy(dstRow, srcRow, head)
 						var x = head
 						for x < rowBytes {
-							let left = *(dstRow + x - bpp) as I64
-							*(dstRow + x) = (*(srcRow + x) as I64 + left & 0xFF) as U8
+							*(dstRow + x) = (*(srcRow + x) + *(dstRow + x - bpp)) as U8
 							x += 1
 						}
 					}

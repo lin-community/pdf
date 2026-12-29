@@ -38,7 +38,7 @@ def PdfDocument {
 		let xref = try LoadXRefChain(data, opts, var budget)
 
 		var arena = PdfArena.New(opts.limits.maxObjects)
-		var objMap: Map[I64, I32] = Map.New()
+		var objMap = Map[I64, I32].WithCapacity(xref.entries.Len() + 8)
 		let objStmNums: List[I64] = []
 
 		// 1. Parse all direct in-use objects from xref table.
@@ -293,27 +293,30 @@ def PdfDocument {
 		})
 	}
 
-	/// Extracts positioned UTF-8 `TextSpan` runs from the 0-based page `pageIndex`.
-	pub fun ExtractText(self, pageIndex: I64) -> List[TextSpan] ! PdfError {
+	/// Extracts positioned UTF-8 `TextSpan` runs from the 0-based page `pageIndex`,
+	/// appending them into `dst` and returning the number of spans added.
+	pub fun ExtractTextInto(self, pageIndex: I64, var dst: List[TextSpan]) -> I64 ! PdfError {
 		if pageIndex < 0 || pageIndex >= self.pages.Len() {
 			return .Err(PdfError.New(.InvalidArgument, "page index out of range"))
 		}
+		let startCount = dst.Len()
 		let p = self.pages[pageIndex]
-		var out: List[TextSpan] = []
 		if p.contentsIdx < 0 {
-			return .Ok(out)
+			return .Ok(0)
 		}
 		let resolver = PdfResolver{ arena: self.arena; objMap: self.objMap; limits: self.limits }
 		var budget = DecodeBudget.New(self.limits)
-		let streamBuf: List[U8] = []
 		let cObj = try resolver.ResolveObj(p.contentsIdx)
+		var streamSlice: Slice[U8] = []
+		var ownedBuf: List[U8] = []
 		match cObj {
 			.Stream(di, rawBytes) => {
 				let dObj = self.arena.Get(di)
-				let decoded = try DecodeStreamWithDict(self.arena, dObj, rawBytes.AsSlice(), var budget)
-				streamBuf.AppendSlice(decoded.AsSlice())
+				ownedBuf = try DecodeStreamWithDict(self.arena, dObj, rawBytes.AsSlice(), var budget)
+				streamSlice = ownedBuf.AsSlice()
 			}
 			.Array(elems) => {
+				let streamBuf: List[U8] = []
 				var i: I64 = 0
 				for i < elems.Len() {
 					let item = try resolver.ResolveObj(elems[i])
@@ -330,26 +333,52 @@ def PdfDocument {
 					}
 					i += 1
 				}
+				ownedBuf = streamBuf
+				streamSlice = ownedBuf.AsSlice()
 			}
 			_ => {}
 		}
-		if streamBuf.Len() == 0 {
-			return .Ok(out)
+		if streamSlice.Len() == 0 {
+			return .Ok(0)
 		}
 		var gs = GraphicsState.Identity()
 		var activeXObjects: Map[I64, Bool] = Map.New()
 		try InterpretContentStream(
 			resolver,
 			pageIndex,
-			streamBuf.AsSlice(),
+			streamSlice,
 			p.resourcesObjIdx,
 			var gs,
 			var budget,
 			0,
 			var activeXObjects,
-			var out,
+			var dst,
 		)
+		.Ok(dst.Len() - startCount)
+	}
+
+	/// Extracts positioned UTF-8 `TextSpan` runs from the 0-based page `pageIndex`.
+	pub fun ExtractText(self, pageIndex: I64) -> List[TextSpan] ! PdfError {
+		var out: List[TextSpan] = []
+		_ = try self.ExtractTextInto(pageIndex, var out)
 		.Ok(out)
+	}
+
+	/// Extracts plain UTF-8 text from the 0-based page `pageIndex` directly into `dst`,
+	/// returning the number of bytes appended.
+	pub fun ExtractPlainTextInto(self, pageIndex: I64, dst: List[U8]) -> I64 ! PdfError {
+		let startLen = dst.Len()
+		var spans: List[TextSpan] = []
+		_ = try self.ExtractTextInto(pageIndex, var spans)
+		var i: I64 = 0
+		for i < spans.Len() {
+			if i > 0 {
+				dst.Push(b' ')
+			}
+			dst.AppendSlice(spans[i].text.Bytes())
+			i += 1
+		}
+		.Ok(dst.Len() - startLen)
 	}
 
 	/// Returns the PDF version string (for example `"1.4"` or `"2.0"`).

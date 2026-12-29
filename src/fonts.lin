@@ -189,8 +189,8 @@ fun LoadFontInfo(resolver: PdfResolver, fontDict: PdfObject, var budget: DecodeB
 						}
 						_ => {}
 					}
-					// Optional fallback check using font crate for embedded FontFile2 metrics if /W is empty.
-					if info.cidWidths.Len() == 0 {
+					// Optional fallback check using font crate for embedded FontFile2 metrics if /W is empty and defaultWidth <= 0.
+					if info.cidWidths.Len() == 0 && info.defaultWidth <= 0.0 {
 						let fd = try resolver.DictGetResolved(cidFont, "FontDescriptor")
 						match try resolver.DictGetResolved(fd, "FontFile2") {
 							.Stream(fi, fRaw) => {

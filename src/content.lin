@@ -1,5 +1,7 @@
 //! PDF content stream interpreter for positioned UTF-8 TextSpan extraction.
 
+import core.math as math
+
 struct GraphicsState {
 	ctm: Array[F64, 6]
 	fontRes: String
@@ -43,20 +45,13 @@ fun TransformPoint6(m: Array[F64, 6], x: F64, y: F64) -> Pt2 {
 	Pt2{ x: x * m[0] + y * m[2] + m[4]; y: x * m[1] + y * m[3] + m[5] }
 }
 
+@Inline
+@NoGC
 fun SqrtApprox(v: F64) -> F64 {
 	if v <= 0.0 {
 		return 0.0
 	}
-	var g = v
-	if g < 1.0 {
-		g = 1.0
-	}
-	var i: I64 = 0
-	for i < 20 {
-		g = 0.5 * (g + v / g)
-		i += 1
-	}
-	g
+	math.Sqrt(v)
 }
 
 enum ContentOperand {
@@ -185,12 +180,12 @@ fun EmitTextBytes(
 		return
 	}
 	let trm = MatMul6(tm, gs.ctm)
-	let pt = TransformPoint6([1.0, 0.0, 0.0, 1.0, 0.0, gs.rise], 0.0, 0.0)
-	let pos = TransformPoint6(trm, pt.x, pt.y)
+	let pos = TransformPoint6(trm, 0.0, gs.rise)
 	let widthTx = fInfo.MeasureWidth(raw, gs.fontSize, gs.charSpace, gs.wordSpace, gs.horizScale)
 	let effScale = SqrtApprox(trm[0] * trm[0] + trm[1] * trm[1])
-	let effFontSize = gs.fontSize * (if effScale > 0.0 { effScale } else { 1.0 })
-	let effWidth = widthTx * (if effScale > 0.0 { effScale } else { 1.0 })
+	let scaleMul = if effScale > 0.0 { effScale } else { 1.0 }
+	let effFontSize = gs.fontSize * scaleMul
+	let effWidth = widthTx * scaleMul
 	out.Push(TextSpan{
 		pageIndex: pageIndex
 		text: decoded
@@ -201,7 +196,8 @@ fun EmitTextBytes(
 		fontSize: effFontSize
 		fontName: fInfo.baseFont
 	})
-	tm = MatMul6([1.0, 0.0, 0.0, 1.0, widthTx, 0.0], tm)
+	tm[4] = widthTx * tm[0] + tm[4]
+	tm[5] = widthTx * tm[1] + tm[5]
 }
 
 fun LoadResourcesFonts(

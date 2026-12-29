@@ -206,37 +206,93 @@ fun ParseTraditionalXRef(
 				}
 				var i: I64 = 0
 				for i < count {
-					let offTok = try cur.NextToken(data, limits.maxStreamBytes)
-					let off = match offTok.kind {
-						.Int(v) => v
-						_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry offset", firstObj + i, offTok.start))
+					cur.SkipWsAndComments(data)
+					var off: I64 = -1
+					var gen: I64 = -1
+					var flagByte: U8 = 0u8
+					// Zero-alloc fast path for standard ASCII `<digits> <digits> <n|f>` traditional xref entries.
+					if cur.pos < cur.end && IsAsciiDigit(data[cur.pos]) {
+						var p = cur.pos
+						var vOff: I64 = 0
+						var ovf = false
+						for p < cur.end && IsAsciiDigit(data[p]) {
+							let d = (data[p] - b'0') as I64
+							if vOff > (9223372036854775807 - d) / 10 {
+								ovf = true
+							} else {
+								vOff = vOff * 10 + d
+							}
+							p += 1
+						}
+						if !ovf && p < cur.end && IsPdfWhitespace(data[p]) {
+							for p < cur.end && IsPdfWhitespace(data[p]) {
+								p += 1
+							}
+							if p < cur.end && IsAsciiDigit(data[p]) {
+								var vGen: I64 = 0
+								var govf = false
+								for p < cur.end && IsAsciiDigit(data[p]) {
+									let d = (data[p] - b'0') as I64
+									if vGen > 65535 {
+										govf = true
+									} else {
+										vGen = vGen * 10 + d
+									}
+									p += 1
+								}
+								if !govf && p < cur.end && IsPdfWhitespace(data[p]) {
+									for p < cur.end && IsPdfWhitespace(data[p]) {
+										p += 1
+									}
+									if p < cur.end && (data[p] == b'n' || data[p] == b'f') &&
+											(p + 1 >= cur.end || IsPdfStop(data[p + 1])) {
+										off = vOff
+										gen = vGen
+										flagByte = data[p]
+										cur.pos = p + 1
+									}
+								}
+							}
+						}
 					}
-					let genTok = try cur.NextToken(data, limits.maxStreamBytes)
-					let gen = match genTok.kind {
-						.Int(v) => v
-						_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry generation", firstObj + i, genTok.start))
+					if flagByte == 0u8 {
+						let offTok = try cur.NextToken(data, limits.maxStreamBytes)
+						off = match offTok.kind {
+							.Int(v) => v
+							_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry offset", firstObj + i, offTok.start))
+						}
+						let genTok = try cur.NextToken(data, limits.maxStreamBytes)
+						gen = match genTok.kind {
+							.Int(v) => v
+							_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry generation", firstObj + i, genTok.start))
+						}
+						let flagTok = try cur.NextToken(data, limits.maxStreamBytes)
+						let flag = match flagTok.kind {
+							.Word(fw) => fw
+							_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry flag", firstObj + i, flagTok.start))
+						}
+						if flag == "n" {
+							flagByte = b'n'
+						} else if flag == "f" {
+							flagByte = b'f'
+						} else {
+							return .Err(PdfError.At(.CorruptXref, "unknown xref flag: " + flag, firstObj + i, flagTok.start))
+						}
 					}
 					if gen < 0 || gen > 65535 {
-						return .Err(PdfError.At(.CorruptXref, "xref entry generation out of range", firstObj + i, genTok.start))
-					}
-					let flagTok = try cur.NextToken(data, limits.maxStreamBytes)
-					let flag = match flagTok.kind {
-						.Word(fw) => fw
-						_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry flag", firstObj + i, flagTok.start))
+						return .Err(PdfError.At(.CorruptXref, "xref entry generation out of range", firstObj + i, cur.pos))
 					}
 					let objNum = firstObj + i
 					match entries.Get(objNum) {
 						.Some(_) => {} // newer incremental revision already defined this object
 						.None => {
-							if flag == "n" {
+							if flagByte == b'n' {
 								if off < 0 || off >= data.Len() {
 									return .Err(PdfError.At(.CorruptXref, "xref entry offset out of bounds", objNum, off))
 								}
 								entries.Set(objNum, .InUse(off, gen))
-							} else if flag == "f" {
-								entries.Set(objNum, .Free)
 							} else {
-								return .Err(PdfError.At(.CorruptXref, "unknown xref flag: " + flag, objNum, flagTok.start))
+								entries.Set(objNum, .Free)
 							}
 						}
 					}

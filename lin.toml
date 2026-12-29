@@ -1,6 +1,6 @@
 [package]
 name = "pdf"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin PDF 1.4-2.0 parser, stream filter decoder (Flate/Predictor, ASCIIHex, ASCII85, LZW, RunLength, DCT), ToUnicode CMap CJK/Latin text and coordinate extractor, outlines, metadata, and basic AcroForm reader."
@@ -8,6 +8,6 @@ description_zh = "纯 Lin 实现的 PDF 1.4–2.0 解析器，支持传统 XRef/
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/gzip" = ">=0.3.0"
+"lin-community/gzip" = ">=0.3.3"
 "lin-community/image" = ">=0.2.3"
 "lin-community/font" = ">=0.1.5"

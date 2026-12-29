@@ -34,10 +34,50 @@ def PdfResolver {
 		.Ok(-1)
 	}
 
+	fun ResolveIdxFast(self, idx: I32) -> I32 ! PdfError {
+		// Zero-allocation fast path for direct values and 1-2 hop references (99.9% of PDFs).
+		let obj0 = self.arena.Get(idx)
+		match obj0 {
+			.Ref(n1, _) => {
+				if 1 > self.limits.maxRefFollowDepth {
+					return .Err(PdfError.At(.LimitExceeded, "indirect reference depth exceeds maxRefFollowDepth", n1, -1))
+				}
+				let idx1 = match self.objMap.Get(n1) {
+					.Some(v) => v
+					.None => return .Ok(-1)
+				}
+				match self.arena.Get(idx1) {
+					.Ref(n2, _) => {
+						if 2 > self.limits.maxRefFollowDepth {
+							return .Err(PdfError.At(.LimitExceeded, "indirect reference depth exceeds maxRefFollowDepth", n2, -1))
+						}
+						if n2 == n1 {
+							return .Err(PdfError.At(.CyclicReference, "cyclic indirect reference detected", n2, -1))
+						}
+						let idx2 = match self.objMap.Get(n2) {
+							.Some(v) => v
+							.None => return .Ok(-1)
+						}
+						match self.arena.Get(idx2) {
+							.Ref(_, _) => {
+								var depth: I64 = 2
+								var seen: Map[I64, Bool] = Map.New()
+								seen.Set(n1, true)
+								seen.Set(n2, true)
+								self.ResolveIdx(idx2, var depth, var seen)
+							}
+							_ => .Ok(idx2)
+						}
+					}
+					_ => .Ok(idx1)
+				}
+			}
+			_ => .Ok(idx)
+		}
+	}
+
 	fun ResolveObj(self, idx: I32) -> PdfObject ! PdfError {
-		var depth: I64 = 0
-		var seen: Map[I64, Bool] = Map.New()
-		let rIdx = try self.ResolveIdx(idx, var depth, var seen)
+		let rIdx = try self.ResolveIdxFast(idx)
 		if rIdx < 0 {
 			return .Ok(.Null)
 		}
@@ -64,9 +104,7 @@ def PdfResolver {
 		if idx < 0 {
 			return .Ok(-1)
 		}
-		var depth: I64 = 0
-		var seen: Map[I64, Bool] = Map.New()
-		self.ResolveIdx(idx, var depth, var seen)
+		self.ResolveIdxFast(idx)
 	}
 
 	fun DictGetString(self, dictObj: PdfObject, key: String) -> String ! PdfError {
@@ -191,9 +229,7 @@ fun CollectPages(
 						}
 						_ => {}
 					}
-					var d: I64 = 0
-					var s: Map[I64, Bool] = Map.New()
-					let kIdx = try resolver.ResolveIdx(kRaw, var d, var s)
+					let kIdx = try resolver.ResolveIdxFast(kRaw)
 					if kIdx >= 0 {
 						try CollectPages(
 							resolver,

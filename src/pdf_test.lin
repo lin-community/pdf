@@ -561,3 +561,94 @@ fun TestPngPredictorDifferential200Rows(t: ^testing.Test) {
 		k += 1
 	}
 }
+
+@Test
+fun TestExtractTextIntoAndSimdPngUpBoundaries(t: ^testing.Test) {
+	let raw = Rt_PdfGenFixtureBytes()
+	let doc = match PdfDocument.Parse(raw.AsSlice(), PdfOptions{}) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("parse failed: " + e.ToString())
+			return
+		}
+	}
+	let spans = match doc.ExtractText(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("extract failed: " + e.ToString())
+			return
+		}
+	}
+	var intoSpans: List[TextSpan] = [
+		TextSpan{
+			pageIndex: -1
+			text: "PRE"
+			x: 0.0
+			y: 0.0
+			width: 0.0
+			height: 0.0
+			fontSize: 10.0
+			fontName: ""
+		},
+	]
+	let added = match doc.ExtractTextInto(0, var intoSpans) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("ExtractTextInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(added, spans.Len())
+	t.Equal(intoSpans.Len(), spans.Len() + 1)
+	t.Equal(intoSpans[0].text, "PRE")
+	var i: I64 = 0
+	for i < spans.Len() {
+		t.Equal(intoSpans[i + 1].text, spans[i].text)
+		i += 1
+	}
+
+	let plainBuf = List[U8].WithCapacity(256)
+	plainBuf.AppendSlice("HDR:".Bytes())
+	let plainLen = match doc.ExtractPlainTextInto(0, plainBuf) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("ExtractPlainTextInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(plainLen > 0, "expected non-empty plain text")
+	t.Assert(String.FromBytes(plainBuf.AsSlice()).StartsWith("HDR:"), "prefix must be preserved")
+
+	// SIMD PNG Up filter (filterType=2) across 15/16/17/33-byte row widths.
+	for rowBytes in [15, 16, 17, 33] {
+		let rows: I64 = 4
+		let enc = List[U8].WithCapacity(rows * (rowBytes + 1))
+		var r: I64 = 0
+		for r < rows {
+			enc.Push(2u8)
+			var x: I64 = 0
+			for x < rowBytes {
+				enc.Push((r * 19 + x * 7 + 3 & 0xFF) as U8)
+				x += 1
+			}
+			r += 1
+		}
+		let parms = DecodeParms{
+			predictor: 12
+			colors: 1
+			bitsPerComponent: 8
+			columns: rowBytes
+		}
+		let decoded = match ApplyPredictor(enc.AsSlice(), parms, DecodeBudget.New(PdfLimits.Default())) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail("PNG Up failed for width " + rowBytes.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Equal(decoded.Len(), rows * rowBytes)
+		// Verify row 3 byte 0 equals sum of filter bytes across rows 0..3 mod 256.
+		let exp = (3 + 22 + 41 + 60 & 0xFF) as U8
+		t.Equal(decoded[3 * rowBytes], exp)
+	}
+}
