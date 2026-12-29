@@ -1,0 +1,868 @@
+//! PDF 1.4–1.7 Standard Security Handler decryption (RC4-40/128 R2/R3 and AES-128-CBC R4).
+//!
+//! NOTE: MD5, RC4, and AES-128-CBC here exist strictly for read compatibility with legacy
+//! ISO 32000-1 encrypted PDF documents (NOT for new cryptographic protocols).
+//! Unsupported revisions (R5/R6, V > 4) fail cleanly with `PdfErrorKind.UnsupportedEncryption`.
+
+// 32-byte standard password padding string (ISO 32000-1 §7.6.3.3 Algorithm 2).
+const PDF_PASS_PAD: Slice[U8] = [
+	0x28u8, 0xBFu8, 0x4Eu8, 0x5Eu8, 0x4Eu8, 0x75u8, 0x8Au8, 0x41u8, 0x64u8, 0x00u8, 0x4Eu8, 0x56u8,
+	0xFFu8, 0xFAu8, 0x01u8, 0x08u8, 0x2Eu8, 0x2Eu8, 0x00u8, 0xB6u8, 0xD0u8, 0x68u8, 0x3Eu8, 0x80u8,
+	0x2Fu8, 0x0Cu8, 0xA9u8, 0xFEu8, 0x64u8, 0x53u8, 0x69u8, 0x7Au8,
+]
+
+// ─── RFC 1321 MD5 (PDF Standard Security Handler key derivation only) ────────
+
+const MD5_S: Slice[U32] = [
+	7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32,
+	17u32, 22u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+	5u32, 9u32, 14u32, 20u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32,
+	16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+	6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+]
+
+const MD5_K: Slice[U32] = [
+	0xD76AA478u32, 0xE8C7B756u32, 0x242070DBu32, 0xC1BDCEEEu32, 0xF57C0FAFu32, 0x4787C62Au32,
+	0xA8304613u32, 0xFD469501u32, 0x698098D8u32, 0x8B44F7AFu32, 0xFFFF5BB1u32, 0x895CD7BEu32,
+	0x6B901122u32, 0xFD987193u32, 0xA679438Eu32, 0x49B40821u32, 0xF61E2562u32, 0xC040B340u32,
+	0x265E5A51u32, 0xE9B6C7AAu32, 0xD62F105Du32, 0x02441453u32, 0xD8A1E681u32, 0xE7D3FBC8u32,
+	0x21E1CDE6u32, 0xC33707D6u32, 0xF4D50D87u32, 0x455A14EDu32, 0xA9E3E905u32, 0xFCEFA3F8u32,
+	0x676F02D9u32, 0x8D2A4C8Au32, 0xFFFA3942u32, 0x8771F681u32, 0x6D9D6122u32, 0xFDE5380Cu32,
+	0xA4BEEA44u32, 0x4BDECFA9u32, 0xF6BB4B60u32, 0xBEBFBC70u32, 0x289B7EC6u32, 0xEAA127FAu32,
+	0xD4EF3085u32, 0x04881D05u32, 0xD9D4D039u32, 0xE6DB99E5u32, 0x1FA27CF8u32, 0xC4AC5665u32,
+	0xF4292244u32, 0x432AFF97u32, 0xAB9423A7u32, 0xFC93A039u32, 0x655B59C3u32, 0x8F0CCC92u32,
+	0xFFEFF47Du32, 0x85845DD1u32, 0x6FA87E4Fu32, 0xFE2CE6E0u32, 0xA3014314u32, 0x4E0811A1u32,
+	0xF7537E82u32, 0xBD3AF235u32, 0x2AD7D2BBu32, 0xEB86D391u32,
+]
+
+fun Md5RotL(x: U32, n: U32) -> U32 {
+	(x << n) | (x >> (32u32 - n))
+}
+
+fun WrapAddU32(a: U32, b: U32) -> U32 {
+	(a as U64 + b as U64) as U32
+}
+
+/// Computes RFC 1321 MD5 digest (PDF Standard Security Handler compatibility only).
+pub fun PdfMd5(data: Slice[U8]) -> Array[U8, 16] {
+	let origLen = data.Len()
+	let bitLen = origLen as U64 * 8u64
+	let paddedLen = ((origLen + 8) / 64 + 1) * 64
+	let msg = List[U8].WithCapacity(paddedLen)
+	msg.AppendSlice(data)
+	msg.Push(0x80u8)
+	for msg.Len() < paddedLen - 8 {
+		msg.Push(0u8)
+	}
+	var bi: I64 = 0
+	for bi < 8 {
+		msg.Push(((bitLen >> ((bi * 8) as U64)) & 0xFFu64) as U8)
+		bi += 1
+	}
+
+	var a0: U32 = 0x67452301u32
+	var b0: U32 = 0xEFCDAB89u32
+	var c0: U32 = 0x98BADCFEu32
+	var d0: U32 = 0x10325476u32
+
+	var off: I64 = 0
+	for off < paddedLen {
+		var m = Array[U32, 16].Zero()
+		var wi: I64 = 0
+		for wi < 16 {
+			let p = off + wi * 4
+			m[wi] = (msg[p] as U32) | ((msg[p + 1] as U32) << 8u32) | ((msg[p + 2] as U32) << 16u32) |
+				((msg[p + 3] as U32) << 24u32)
+			wi += 1
+		}
+		var a = a0
+		var b = b0
+		var c = c0
+		var d = d0
+		var i: I64 = 0
+		for i < 64 {
+			var f: U32 = 0u32
+			var g: I64 = 0
+			if i < 16 {
+				f = (b & c) | ((b ^ 0xFFFFFFFFu32) & d)
+				g = i
+			} else if i < 32 {
+				f = (d & b) | ((d ^ 0xFFFFFFFFu32) & c)
+				g = (5 * i + 1) % 16
+			} else if i < 48 {
+				f = b ^ c ^ d
+				g = (3 * i + 5) % 16
+			} else {
+				f = c ^ (b | (d ^ 0xFFFFFFFFu32))
+				g = 7 * i % 16
+			}
+			f = WrapAddU32(WrapAddU32(WrapAddU32(f, a), MD5_K[i]), m[g])
+			a = d
+			d = c
+			c = b
+			b = WrapAddU32(b, Md5RotL(f, MD5_S[i]))
+			i += 1
+		}
+		a0 = WrapAddU32(a0, a)
+		b0 = WrapAddU32(b0, b)
+		c0 = WrapAddU32(c0, c)
+		d0 = WrapAddU32(d0, d)
+		off += 64
+	}
+	var out = Array[U8, 16].Zero()
+	let ws: Array[U32, 4] = [a0, b0, c0, d0]
+	var k: I64 = 0
+	for k < 4 {
+		out[k * 4] = (ws[k] & 0xFFu32) as U8
+		out[k * 4 + 1] = ((ws[k] >> 8u32) & 0xFFu32) as U8
+		out[k * 4 + 2] = ((ws[k] >> 16u32) & 0xFFu32) as U8
+		out[k * 4 + 3] = ((ws[k] >> 24u32) & 0xFFu32) as U8
+		k += 1
+	}
+	out
+}
+
+// ─── RC4 (PDF R2/R3/R4 V2 compatibility only) ────────────────────────────────
+
+/// Applies RC4 keystream XOR to `data` using `key` (PDF R2/R3/R4 compatibility only).
+pub fun Rc4Crypt(key: Slice[U8], data: Slice[U8]) -> List[U8] {
+	if key.Len() == 0 {
+		let copy = List[U8].WithCapacity(data.Len())
+		copy.AppendSlice(data)
+		return copy
+	}
+	var s = Array[U8, 256].Zero()
+	var i: I64 = 0
+	for i < 256 {
+		s[i] = i as U8
+		i += 1
+	}
+	var j: I64 = 0
+	i = 0
+	for i < 256 {
+		j = j + s[i] as I64 + key[i % key.Len()] as I64 & 0xFF
+		let tmp = s[i]
+		s[i] = s[j]
+		s[j] = tmp
+		i += 1
+	}
+	let out = List[U8].WithCapacity(data.Len())
+	i = 0
+	j = 0
+	var k: I64 = 0
+	for k < data.Len() {
+		i = i + 1 & 0xFF
+		j = j + s[i] as I64 & 0xFF
+		let tmp = s[i]
+		s[i] = s[j]
+		s[j] = tmp
+		let ks = s[s[i] as I64 + s[j] as I64 & 0xFF]
+		out.Push(data[k] ^ ks)
+		k += 1
+	}
+	out
+}
+
+// ─── AES-128-CBC (PDF R4 AESV2 compatibility only) ───────────────────────────
+
+const AES_SBOX: Slice[U8] = [
+	0x63u8, 0x7Cu8, 0x77u8, 0x7Bu8, 0xF2u8, 0x6Bu8, 0x6Fu8, 0xC5u8, 0x30u8, 0x01u8, 0x67u8, 0x2Bu8,
+	0xFEu8, 0xD7u8, 0xABu8, 0x76u8, 0xCAu8, 0x82u8, 0xC9u8, 0x7Du8, 0xFAu8, 0x59u8, 0x47u8, 0xF0u8,
+	0xADu8, 0xD4u8, 0xA2u8, 0xAFu8, 0x9Cu8, 0xA4u8, 0x72u8, 0xC0u8, 0xB7u8, 0xFDu8, 0x93u8, 0x26u8,
+	0x36u8, 0x3Fu8, 0xF7u8, 0xCCu8, 0x34u8, 0xA5u8, 0xE5u8, 0xF1u8, 0x71u8, 0xD8u8, 0x31u8, 0x15u8,
+	0x04u8, 0xC7u8, 0x23u8, 0xC3u8, 0x18u8, 0x96u8, 0x05u8, 0x9Au8, 0x07u8, 0x12u8, 0x80u8, 0xE2u8,
+	0xEBu8, 0x27u8, 0xB2u8, 0x75u8, 0x09u8, 0x83u8, 0x2Cu8, 0x1Au8, 0x1Bu8, 0x6Eu8, 0x5Au8, 0xA0u8,
+	0x52u8, 0x3Bu8, 0xD6u8, 0xB3u8, 0x29u8, 0xE3u8, 0x2Fu8, 0x84u8, 0x53u8, 0xD1u8, 0x00u8, 0xEDu8,
+	0x20u8, 0xFCu8, 0xB1u8, 0x5Bu8, 0x6Au8, 0xCBu8, 0xBEu8, 0x39u8, 0x4Au8, 0x4Cu8, 0x58u8, 0xCFu8,
+	0xD0u8, 0xEFu8, 0xAAu8, 0xFBu8, 0x43u8, 0x4Du8, 0x33u8, 0x85u8, 0x45u8, 0xF9u8, 0x02u8, 0x7Fu8,
+	0x50u8, 0x3Cu8, 0x9Fu8, 0xA8u8, 0x51u8, 0xA3u8, 0x40u8, 0x8Fu8, 0x92u8, 0x9Du8, 0x38u8, 0xF5u8,
+	0xBCu8, 0xB6u8, 0xDAu8, 0x21u8, 0x10u8, 0xFFu8, 0xF3u8, 0xD2u8, 0xCDu8, 0x0Cu8, 0x13u8, 0xECu8,
+	0x5Fu8, 0x97u8, 0x44u8, 0x17u8, 0xC4u8, 0xA7u8, 0x7Eu8, 0x3Du8, 0x64u8, 0x5Du8, 0x19u8, 0x73u8,
+	0x60u8, 0x81u8, 0x4Fu8, 0xDCu8, 0x22u8, 0x2Au8, 0x90u8, 0x88u8, 0x46u8, 0xEEu8, 0xB8u8, 0x14u8,
+	0xDEu8, 0x5Eu8, 0x0Bu8, 0xDBu8, 0xE0u8, 0x32u8, 0x3Au8, 0x0Au8, 0x49u8, 0x06u8, 0x24u8, 0x5Cu8,
+	0xC2u8, 0xD3u8, 0xACu8, 0x62u8, 0x91u8, 0x95u8, 0xE4u8, 0x79u8, 0xE7u8, 0xC8u8, 0x37u8, 0x6Du8,
+	0x8Du8, 0xD5u8, 0x4Eu8, 0xA9u8, 0x6Cu8, 0x56u8, 0xF4u8, 0xEAu8, 0x65u8, 0x7Au8, 0xAEu8, 0x08u8,
+	0xBAu8, 0x78u8, 0x25u8, 0x2Eu8, 0x1Cu8, 0xA6u8, 0xB4u8, 0xC6u8, 0xE8u8, 0xDDu8, 0x74u8, 0x1Fu8,
+	0x4Bu8, 0xBDu8, 0x8Bu8, 0x8Au8, 0x70u8, 0x3Eu8, 0xB5u8, 0x66u8, 0x48u8, 0x03u8, 0xF6u8, 0x0Eu8,
+	0x61u8, 0x35u8, 0x57u8, 0xB9u8, 0x86u8, 0xC1u8, 0x1Du8, 0x9Eu8, 0xE1u8, 0xF8u8, 0x98u8, 0x11u8,
+	0x69u8, 0xD9u8, 0x8Eu8, 0x94u8, 0x9Bu8, 0x1Eu8, 0x87u8, 0xE9u8, 0xCEu8, 0x55u8, 0x28u8, 0xDFu8,
+	0x8Cu8, 0xA1u8, 0x89u8, 0x0Du8, 0xBFu8, 0xE6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2Du8, 0x0Fu8,
+	0xB0u8, 0x54u8, 0xBBu8, 0x16u8,
+]
+
+const AES_INV_SBOX: Slice[U8] = [
+	0x52u8, 0x09u8, 0x6Au8, 0xD5u8, 0x30u8, 0x36u8, 0xA5u8, 0x38u8, 0xBFu8, 0x40u8, 0xA3u8, 0x9Eu8,
+	0x81u8, 0xF3u8, 0xD7u8, 0xFBu8, 0x7Cu8, 0xE3u8, 0x39u8, 0x82u8, 0x9Bu8, 0x2Fu8, 0xFFu8, 0x87u8,
+	0x34u8, 0x8Eu8, 0x43u8, 0x44u8, 0xC4u8, 0xDEu8, 0xE9u8, 0xCBu8, 0x54u8, 0x7Bu8, 0x94u8, 0x32u8,
+	0xA6u8, 0xC2u8, 0x23u8, 0x3Du8, 0xEEu8, 0x4Cu8, 0x95u8, 0x0Bu8, 0x42u8, 0xFAu8, 0xC3u8, 0x4Eu8,
+	0x08u8, 0x2Eu8, 0xA1u8, 0x66u8, 0x28u8, 0xD9u8, 0x24u8, 0xB2u8, 0x76u8, 0x5Bu8, 0xA2u8, 0x49u8,
+	0x6Du8, 0x8Bu8, 0xD1u8, 0x25u8, 0x72u8, 0xF8u8, 0xF6u8, 0x64u8, 0x86u8, 0x68u8, 0x98u8, 0x16u8,
+	0xD4u8, 0xA4u8, 0x5Cu8, 0xCCu8, 0x5Du8, 0x65u8, 0xB6u8, 0x92u8, 0x6Cu8, 0x70u8, 0x48u8, 0x50u8,
+	0xFDu8, 0xEDu8, 0xB9u8, 0xDAu8, 0x5Eu8, 0x15u8, 0x46u8, 0x57u8, 0xA7u8, 0x8Du8, 0x9Du8, 0x84u8,
+	0x90u8, 0xD8u8, 0xABu8, 0x00u8, 0x8Cu8, 0xBCu8, 0xD3u8, 0x0Au8, 0xF7u8, 0xE4u8, 0x58u8, 0x05u8,
+	0xB8u8, 0xB3u8, 0x45u8, 0x06u8, 0xD0u8, 0x2Cu8, 0x1Eu8, 0x8Fu8, 0xCAu8, 0x3Fu8, 0x0Fu8, 0x02u8,
+	0xC1u8, 0xAFu8, 0xBDu8, 0x03u8, 0x01u8, 0x13u8, 0x8Au8, 0x6Bu8, 0x3Au8, 0x91u8, 0x11u8, 0x41u8,
+	0x4Fu8, 0x67u8, 0xDCu8, 0xEAu8, 0x97u8, 0xF2u8, 0xCFu8, 0xCEu8, 0xF0u8, 0xB4u8, 0xE6u8, 0x73u8,
+	0x96u8, 0xACu8, 0x74u8, 0x22u8, 0xE7u8, 0xADu8, 0x35u8, 0x85u8, 0xE2u8, 0xF9u8, 0x37u8, 0xE8u8,
+	0x1Cu8, 0x75u8, 0xDFu8, 0x6Eu8, 0x47u8, 0xF1u8, 0x1Au8, 0x71u8, 0x1Du8, 0x29u8, 0xC5u8, 0x89u8,
+	0x6Fu8, 0xB7u8, 0x62u8, 0x0Eu8, 0xAAu8, 0x18u8, 0xBEu8, 0x1Bu8, 0xFCu8, 0x56u8, 0x3Eu8, 0x4Bu8,
+	0xC6u8, 0xD2u8, 0x79u8, 0x20u8, 0x9Au8, 0xDBu8, 0xC0u8, 0xFEu8, 0x78u8, 0xCDu8, 0x5Au8, 0xF4u8,
+	0x1Fu8, 0xDDu8, 0xA8u8, 0x33u8, 0x88u8, 0x07u8, 0xC7u8, 0x31u8, 0xB1u8, 0x12u8, 0x10u8, 0x59u8,
+	0x27u8, 0x80u8, 0xECu8, 0x5Fu8, 0x60u8, 0x51u8, 0x7Fu8, 0xA9u8, 0x19u8, 0xB5u8, 0x4Au8, 0x0Du8,
+	0x2Du8, 0xE5u8, 0x7Au8, 0x9Fu8, 0x93u8, 0xC9u8, 0x9Cu8, 0xEFu8, 0xA0u8, 0xE0u8, 0x3Bu8, 0x4Du8,
+	0xAEu8, 0x2Au8, 0xF5u8, 0xB0u8, 0xC8u8, 0xEBu8, 0xBBu8, 0x3Cu8, 0x83u8, 0x53u8, 0x99u8, 0x61u8,
+	0x17u8, 0x2Bu8, 0x04u8, 0x7Eu8, 0xBAu8, 0x77u8, 0xD6u8, 0x26u8, 0xE1u8, 0x69u8, 0x14u8, 0x63u8,
+	0x55u8, 0x21u8, 0x0Cu8, 0x7Du8,
+]
+
+const AES_RCON: Slice[U8] = [
+	0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1Bu8, 0x36u8,
+]
+
+fun AesXtime(x: U8) -> U8 {
+	let hi = (x & 0x80u8) != 0u8
+	let r = (x << 1u8) & 0xFFu8
+	if hi { r ^ 0x1Bu8 } else { r }
+}
+
+fun AesMulGf(a: U8, b: U8) -> U8 {
+	var p: U8 = 0u8
+	var x = a
+	var y = b
+	var i: I64 = 0
+	for i < 8 {
+		if (y & 1u8) != 0u8 {
+			p = p ^ x
+		}
+		x = AesXtime(x)
+		y = y >> 1u8
+		i += 1
+	}
+	p
+}
+
+fun Aes128ExpandKey(key: Slice[U8]) -> Array[U8, 176] {
+	var rk = Array[U8, 176].Zero()
+	var i: I64 = 0
+	for i < 16 {
+		rk[i] = key[i]
+		i += 1
+	}
+	var bytesGen: I64 = 16
+	var rconIdx: I64 = 0
+	for bytesGen < 176 {
+		var t0 = rk[bytesGen - 4]
+		var t1 = rk[bytesGen - 3]
+		var t2 = rk[bytesGen - 2]
+		var t3 = rk[bytesGen - 1]
+		if bytesGen % 16 == 0 {
+			let rot = t0
+			t0 = AES_SBOX[t1 as I64] ^ AES_RCON[rconIdx]
+			t1 = AES_SBOX[t2 as I64]
+			t2 = AES_SBOX[t3 as I64]
+			t3 = AES_SBOX[rot as I64]
+			rconIdx += 1
+		}
+		rk[bytesGen] = rk[bytesGen - 16] ^ t0
+		rk[bytesGen + 1] = rk[bytesGen - 15] ^ t1
+		rk[bytesGen + 2] = rk[bytesGen - 14] ^ t2
+		rk[bytesGen + 3] = rk[bytesGen - 13] ^ t3
+		bytesGen += 4
+	}
+	rk
+}
+
+/// Encrypts a single 16-byte block with AES-128 (FIPS-197).
+pub fun Aes128EncryptBlock(rk: Array[U8, 176], block: Array[U8, 16]) -> Array[U8, 16] {
+	var s = block
+	var i: I64 = 0
+	for i < 16 {
+		s[i] = s[i] ^ rk[i]
+		i += 1
+	}
+	var round: I64 = 1
+	for round <= 10 {
+		i = 0
+		for i < 16 {
+			s[i] = AES_SBOX[s[i] as I64]
+			i += 1
+		}
+		// ShiftRows
+		let t1 = s[1]
+		s[1] = s[5]
+		s[5] = s[9]
+		s[9] = s[13]
+		s[13] = t1
+		let t2 = s[2]
+		let t6 = s[6]
+		s[2] = s[10]
+		s[6] = s[14]
+		s[10] = t2
+		s[14] = t6
+		let t15 = s[15]
+		s[15] = s[11]
+		s[11] = s[7]
+		s[7] = s[3]
+		s[3] = t15
+		if round < 10 {
+			var c: I64 = 0
+			for c < 4 {
+				let p = c * 4
+				let a0 = s[p]
+				let a1 = s[p + 1]
+				let a2 = s[p + 2]
+				let a3 = s[p + 3]
+				s[p] = AesMulGf(a0, 2u8) ^ AesMulGf(a1, 3u8) ^ a2 ^ a3
+				s[p + 1] = a0 ^ AesMulGf(a1, 2u8) ^ AesMulGf(a2, 3u8) ^ a3
+				s[p + 2] = a0 ^ a1 ^ AesMulGf(a2, 2u8) ^ AesMulGf(a3, 3u8)
+				s[p + 3] = AesMulGf(a0, 3u8) ^ a1 ^ a2 ^ AesMulGf(a3, 2u8)
+				c += 1
+			}
+		}
+		let rOff = round * 16
+		i = 0
+		for i < 16 {
+			s[i] = s[i] ^ rk[rOff + i]
+			i += 1
+		}
+		round += 1
+	}
+	s
+}
+
+/// Decrypts a single 16-byte block with AES-128 (FIPS-197).
+pub fun Aes128DecryptBlock(rk: Array[U8, 176], block: Array[U8, 16]) -> Array[U8, 16] {
+	var s = block
+	var i: I64 = 0
+	for i < 16 {
+		s[i] = s[i] ^ rk[160 + i]
+		i += 1
+	}
+	var round: I64 = 9
+	for round >= 0 {
+		// InvShiftRows
+		let t13 = s[13]
+		s[13] = s[9]
+		s[9] = s[5]
+		s[5] = s[1]
+		s[1] = t13
+		let t2 = s[2]
+		let t6 = s[6]
+		s[2] = s[10]
+		s[6] = s[14]
+		s[10] = t2
+		s[14] = t6
+		let t3 = s[3]
+		s[3] = s[7]
+		s[7] = s[11]
+		s[11] = s[15]
+		s[15] = t3
+		i = 0
+		for i < 16 {
+			s[i] = AES_INV_SBOX[s[i] as I64]
+			i += 1
+		}
+		let rOff = round * 16
+		i = 0
+		for i < 16 {
+			s[i] = s[i] ^ rk[rOff + i]
+			i += 1
+		}
+		if round > 0 {
+			var c: I64 = 0
+			for c < 4 {
+				let p = c * 4
+				let a0 = s[p]
+				let a1 = s[p + 1]
+				let a2 = s[p + 2]
+				let a3 = s[p + 3]
+				s[p] = AesMulGf(a0, 0x0Eu8) ^ AesMulGf(a1, 0x0Bu8) ^ AesMulGf(a2, 0x0Du8) ^ AesMulGf(a3, 0x09u8)
+				s[p + 1] = AesMulGf(a0, 0x09u8) ^ AesMulGf(a1, 0x0Eu8) ^ AesMulGf(a2, 0x0Bu8) ^ AesMulGf(a3, 0x0Du8)
+				s[p + 2] = AesMulGf(a0, 0x0Du8) ^ AesMulGf(a1, 0x09u8) ^ AesMulGf(a2, 0x0Eu8) ^ AesMulGf(a3, 0x0Bu8)
+				s[p + 3] = AesMulGf(a0, 0x0Bu8) ^ AesMulGf(a1, 0x0Du8) ^ AesMulGf(a2, 0x09u8) ^ AesMulGf(a3, 0x0Eu8)
+				c += 1
+			}
+		}
+		round -= 1
+	}
+	s
+}
+
+/// Decrypts an AES-128-CBC ciphertext prefixed with a 16-byte IV and validates PKCS#7 padding.
+pub fun Aes128CbcDecrypt(key: Slice[U8], ivAndCipher: Slice[U8]) -> List[U8] ! PdfError {
+	if key.Len() != 16 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "AES-128 key must be 16 bytes"))
+	}
+	if ivAndCipher.Len() == 0 {
+		return .Ok([])
+	}
+	if ivAndCipher.Len() < 32 || ivAndCipher.Len() % 16 != 0 {
+		return .Err(PdfError.New(.CorruptStream, "invalid AES-128-CBC ciphertext length"))
+	}
+	let rk = Aes128ExpandKey(key)
+	var prev = Array[U8, 16].Zero()
+	var i: I64 = 0
+	for i < 16 {
+		prev[i] = ivAndCipher[i]
+		i += 1
+	}
+	let ctLen = ivAndCipher.Len() - 16
+	let out = List[U8].WithCapacity(ctLen)
+	var off: I64 = 16
+	for off < ivAndCipher.Len() {
+		var blk = Array[U8, 16].Zero()
+		i = 0
+		for i < 16 {
+			blk[i] = ivAndCipher[off + i]
+			i += 1
+		}
+		let dec = Aes128DecryptBlock(rk, blk)
+		i = 0
+		for i < 16 {
+			out.Push(dec[i] ^ prev[i])
+			i += 1
+		}
+		prev = blk
+		off += 16
+	}
+	// Constant-time-style PKCS#7 padding validation.
+	let pad = out[out.Len() - 1] as I64
+	if pad < 1 || pad > 16 || pad > out.Len() {
+		return .Err(PdfError.New(.UnsupportedEncryption, "invalid PKCS#7 padding (wrong password or corrupt object)"))
+	}
+	var bad: U8 = 0u8
+	var pi: I64 = 0
+	for pi < pad {
+		bad = bad | (out[out.Len() - 1 - pi] ^ (pad as U8))
+		pi += 1
+	}
+	if bad != 0u8 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "invalid PKCS#7 padding bytes"))
+	}
+	let trimmed = List[U8].WithCapacity(out.Len() - pad)
+	trimmed.AppendSlice(out.AsSlice()[0..out.Len() - pad])
+	.Ok(trimmed)
+}
+
+/// Encrypts `plain` with AES-128-CBC + PKCS#7 padding, prefixing the 16-byte `iv` (for tests).
+pub fun Aes128CbcEncrypt(key: Slice[U8], iv: Array[U8, 16], plain: Slice[U8]) -> List[U8] {
+	let rk = Aes128ExpandKey(key)
+	let padLen = 16 - plain.Len() % 16
+	let padded = List[U8].WithCapacity(plain.Len() + padLen)
+	padded.AppendSlice(plain)
+	var pi: I64 = 0
+	for pi < padLen {
+		padded.Push(padLen as U8)
+		pi += 1
+	}
+	let out = List[U8].WithCapacity(16 + padded.Len())
+	out.AppendSlice(iv.AsSlice())
+	var prev = iv
+	var off: I64 = 0
+	for off < padded.Len() {
+		var blk = Array[U8, 16].Zero()
+		var i: I64 = 0
+		for i < 16 {
+			blk[i] = padded[off + i] ^ prev[i]
+			i += 1
+		}
+		let enc = Aes128EncryptBlock(rk, blk)
+		out.AppendSlice(enc.AsSlice())
+		prev = enc
+		off += 16
+	}
+	out
+}
+
+// ─── ISO 32000-1 Standard Security Handler (V=1..4, R=2..4) ──────────────────
+
+/// Parsed `/Encrypt` dictionary parameters for the PDF Standard Security Handler.
+pub struct PdfEncryptInfo {
+	pub v: I64
+	pub r: I64
+	pub lengthBits: I64
+	pub permissions: I64
+	pub ownerHash: List[U8]
+	pub userHash: List[U8]
+	pub fileId: List[U8]
+	pub encryptMetadata: Bool = true
+	pub strFilter: String = "V2"
+	pub stmFilter: String = "V2"
+	pub encryptObjNum: I64 = -1
+}
+
+/// Active decryption context derived from a verified user password.
+pub struct PdfDecryptContext {
+	pub info: PdfEncryptInfo
+	pub fileKey: List[U8]
+}
+
+fun PadPassword32(password: String) -> Array[U8, 32] {
+	var out = Array[U8, 32].Zero()
+	let raw = password.Bytes()
+	let take = if raw.Len() < 32 { raw.Len() } else { 32 }
+	var i: I64 = 0
+	for i < take {
+		out[i] = raw[i]
+		i += 1
+	}
+	var j: I64 = 0
+	for take + j < 32 {
+		out[take + j] = PDF_PASS_PAD[j]
+		j += 1
+	}
+	out
+}
+
+/// ISO 32000-1 Algorithm 2: computes the file encryption key from `/Encrypt` metadata and password.
+pub fun ComputeFileEncryptionKey(info: PdfEncryptInfo, password: String) -> List[U8] ! PdfError {
+	if info.v < 1 || info.v > 4 {
+		return .Err(PdfError.New(
+			.UnsupportedEncryption,
+			"unsupported /Encrypt /V=" + info.v.ToString() + " (only V1..V4 supported)",
+		))
+	}
+	if info.r < 2 || info.r > 4 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "unsupported /Encrypt /R=" + info.r.ToString() + " (R5/R6 rejected)"))
+	}
+	let keyLen = info.lengthBits / 8
+	if keyLen < 5 || keyLen > 16 || info.lengthBits % 8 != 0 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "invalid /Encrypt /Length bits"))
+	}
+	if info.ownerHash.Len() < 32 {
+		return .Err(PdfError.New(.InvalidFormat, "/Encrypt /O must be at least 32 bytes"))
+	}
+	let pad = PadPassword32(password)
+	let buf = List[U8].WithCapacity(32 + 32 + 4 + info.fileId.Len() + 4)
+	buf.AppendSlice(pad.AsSlice())
+	buf.AppendSlice(info.ownerHash.AsSlice()[0..32])
+	let pU32 = info.permissions as U32
+	buf.Push((pU32 & 0xFFu32) as U8)
+	buf.Push(((pU32 >> 8u32) & 0xFFu32) as U8)
+	buf.Push(((pU32 >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((pU32 >> 24u32) & 0xFFu32) as U8)
+	if info.fileId.Len() > 0 {
+		buf.AppendSlice(info.fileId.AsSlice())
+	}
+	if info.r >= 4 && !info.encryptMetadata {
+		buf.Push(0xFFu8)
+		buf.Push(0xFFu8)
+		buf.Push(0xFFu8)
+		buf.Push(0xFFu8)
+	}
+	var digest = PdfMd5(buf.AsSlice())
+	if info.r >= 3 {
+		var iter: I64 = 0
+		for iter < 50 {
+			digest = PdfMd5(digest.AsSlice()[0..keyLen])
+			iter += 1
+		}
+	}
+	let key = List[U8].WithCapacity(keyLen)
+	key.AppendSlice(digest.AsSlice()[0..keyLen])
+	.Ok(key)
+}
+
+/// ISO 32000-1 Algorithms 4 & 5: computes expected `/U` entry for verifying user password.
+pub fun ComputeUserHash(info: PdfEncryptInfo, fileKey: Slice[U8]) -> Array[U8, 32] {
+	var out = Array[U8, 32].Zero()
+	if info.r == 2 {
+		let enc = Rc4Crypt(fileKey, PDF_PASS_PAD)
+		var i: I64 = 0
+		for i < 32 {
+			out[i] = enc[i]
+			i += 1
+		}
+		return out
+	}
+	let hIn = List[U8].WithCapacity(32 + info.fileId.Len())
+	hIn.AppendSlice(PDF_PASS_PAD)
+	if info.fileId.Len() > 0 {
+		hIn.AppendSlice(info.fileId.AsSlice())
+	}
+	let baseHash = PdfMd5(hIn.AsSlice())
+	var cur = Rc4Crypt(fileKey, baseHash.AsSlice())
+	var iter: I64 = 1
+	for iter <= 19 {
+		let roundKey = List[U8].WithCapacity(fileKey.Len())
+		var ki: I64 = 0
+		for ki < fileKey.Len() {
+			roundKey.Push(fileKey[ki] ^ (iter as U8))
+			ki += 1
+		}
+		cur = Rc4Crypt(roundKey.AsSlice(), cur.AsSlice())
+		iter += 1
+	}
+	var i: I64 = 0
+	for i < 16 {
+		out[i] = cur[i]
+		i += 1
+	}
+	out
+}
+
+/// Verifies `password` against `info` and returns a `PdfDecryptContext` when valid.
+pub fun AuthenticateUserPassword(info: PdfEncryptInfo, password: String) -> PdfDecryptContext ! PdfError {
+	if info.userHash.Len() < 32 {
+		return .Err(PdfError.New(.InvalidFormat, "/Encrypt /U must be at least 32 bytes"))
+	}
+	let key = try ComputeFileEncryptionKey(info, password)
+	let wantU = ComputeUserHash(info, key.AsSlice())
+	let cmpLen: I64 = if info.r == 2 { 32 } else { 16 }
+	var diff: U8 = 0u8
+	var i: I64 = 0
+	for i < cmpLen {
+		diff = diff | (wantU[i] ^ info.userHash[i])
+		i += 1
+	}
+	if diff != 0u8 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "invalid PDF user password"))
+	}
+	.Ok(PdfDecryptContext{ info: info; fileKey: key })
+}
+
+/// ISO 32000-1 Algorithm 1: derives per-object encryption key.
+pub fun DeriveObjectKey(fileKey: Slice[U8], objNum: I64, genNum: I64, isAes: Bool) -> List[U8] {
+	let inBuf = List[U8].WithCapacity(fileKey.Len() + 9)
+	inBuf.AppendSlice(fileKey)
+	inBuf.Push((objNum & 0xFF) as U8)
+	inBuf.Push(((objNum >> 8) & 0xFF) as U8)
+	inBuf.Push(((objNum >> 16) & 0xFF) as U8)
+	inBuf.Push((genNum & 0xFF) as U8)
+	inBuf.Push(((genNum >> 8) & 0xFF) as U8)
+	if isAes {
+		// ASCII "sAlT"
+		inBuf.Push(0x73u8)
+		inBuf.Push(0x41u8)
+		inBuf.Push(0x6Cu8)
+		inBuf.Push(0x54u8)
+	}
+	let digest = PdfMd5(inBuf.AsSlice())
+	let outLen = if fileKey.Len() + 5 < 16 {
+		fileKey.Len() + 5
+	} else {
+		16
+	}
+	let out = List[U8].WithCapacity(outLen)
+	out.AppendSlice(digest.AsSlice()[0..outLen])
+	out
+}
+
+/// Decrypts a PDF string or stream payload using the derived object key.
+pub fun DecryptPdfObjectBytes(
+	ctx: PdfDecryptContext,
+	objNum: I64,
+	genNum: I64,
+	data: Slice[U8],
+	isStream: Bool,
+) -> List[U8] ! PdfError {
+	if objNum == ctx.info.encryptObjNum {
+		let copy = List[U8].WithCapacity(data.Len())
+		copy.AppendSlice(data)
+		return .Ok(copy)
+	}
+	let method = if isStream {
+		ctx.info.stmFilter
+	} else {
+		ctx.info.strFilter
+	}
+	if method == "Identity" || method == "None" {
+		let copy = List[U8].WithCapacity(data.Len())
+		copy.AppendSlice(data)
+		return .Ok(copy)
+	}
+	let isAes = method == "AESV2"
+	if !isAes && method != "V2" {
+		return .Err(PdfError.New(.UnsupportedEncryption, "unsupported crypt filter method: " + method))
+	}
+	let objKey = DeriveObjectKey(ctx.fileKey.AsSlice(), objNum, genNum, isAes)
+	if isAes {
+		return Aes128CbcDecrypt(objKey.AsSlice(), data)
+	}
+	.Ok(Rc4Crypt(objKey.AsSlice(), data))
+}
+
+/// Recursively decrypts strings and stream payloads inside an arena object for `(objNum, genNum)`,
+/// returning a new arena index with decrypted copies.
+pub fun DecryptArenaObject(
+	ctx: PdfDecryptContext,
+	objNum: I64,
+	genNum: I64,
+	idx: I32,
+	var arena: PdfArena,
+	depth: I64,
+	maxDepth: I64,
+) -> I32 ! PdfError {
+	if idx < 0 || objNum == ctx.info.encryptObjNum || depth > maxDepth {
+		return .Ok(idx)
+	}
+	match arena.Get(idx) {
+		.Str(raw) => {
+			let dec = try DecryptPdfObjectBytes(ctx, objNum, genNum, raw.AsSlice(), false)
+			arena.Push(.Str(dec))
+		}
+		.Array(elems) => {
+			let next = List[I32].WithCapacity(elems.Len())
+			var i: I64 = 0
+			for i < elems.Len() {
+				next.Push(try DecryptArenaObject(ctx, objNum, genNum, elems[i], var arena, depth + 1, maxDepth))
+				i += 1
+			}
+			arena.Push(.Array(next))
+		}
+		.Dict(pairs) => {
+			let next = List[struct(String, I32)].WithCapacity(pairs.Len())
+			var i: I64 = 0
+			for i < pairs.Len() {
+				let p = pairs[i]
+				let di = try DecryptArenaObject(ctx, objNum, genNum, p.1, var arena, depth + 1, maxDepth)
+				next.Push(.(p.0, di))
+				i += 1
+			}
+			arena.Push(.Dict(next))
+		}
+		.Stream(dictIdx, rawBytes) => {
+			let newDictIdx = try DecryptArenaObject(ctx, objNum, genNum, dictIdx, var arena, depth + 1, maxDepth)
+			// Skip decrypting /XRef or /ObjStm streams if already processed raw.
+			let dObj = arena.Get(newDictIdx)
+			let ty = match DictGetNameRaw(arena, dObj, "Type") {
+				.Some(t) => t
+				.None => ""
+			}
+			if ty == "XRef" {
+				return arena.Push(.Stream(newDictIdx, rawBytes))
+			}
+			let dec = try DecryptPdfObjectBytes(ctx, objNum, genNum, rawBytes.AsSlice(), true)
+			arena.Push(.Stream(newDictIdx, dec))
+		}
+		_ => .Ok(idx)
+	}
+}
+
+pub fun ParseEncryptInfo(resolver: PdfResolver, encryptObjNum: I64, fileId: List[U8]) -> PdfEncryptInfo ! PdfError {
+	let encObj = resolver.ResolveObjNum(encryptObjNum)
+	match encObj {
+		.Dict(_) => {}
+		_ => return .Err(PdfError.At(.InvalidFormat, "missing or invalid /Encrypt dictionary", encryptObjNum, -1))
+	}
+	let filter = match DictGetNameRaw(resolver.arena, encObj, "Filter") {
+		.Some(f) => f
+		.None => "Standard"
+	}
+	if filter != "Standard" {
+		return .Err(PdfError.New(.UnsupportedEncryption, "unsupported /Encrypt /Filter: " + filter))
+	}
+	let v = match DictGetIntRaw(resolver.arena, encObj, "V") {
+		.Some(n) => n
+		.None => 0
+	}
+	if v < 1 || v > 4 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "unsupported /Encrypt /V=" + v.ToString()))
+	}
+	let r = match DictGetIntRaw(resolver.arena, encObj, "R") {
+		.Some(n) => n
+		.None => 0
+	}
+	if r < 2 || r > 4 {
+		return .Err(PdfError.New(.UnsupportedEncryption, "unsupported /Encrypt /R=" + r.ToString()))
+	}
+	let defaultLen: I64 = if v == 1 { 40 } else { 128 }
+	let lengthBits = match DictGetIntRaw(resolver.arena, encObj, "Length") {
+		.Some(n) => n
+		.None => defaultLen
+	}
+	let perms = match DictGetIntRaw(resolver.arena, encObj, "P") {
+		.Some(n) => n
+		.None => 0
+	}
+	let oBytes = match DictGetBytesRaw(resolver.arena, encObj, "O") {
+		.Some(b) => b
+		.None => return .Err(PdfError.New(.InvalidFormat, "/Encrypt missing /O entry"))
+	}
+	let uBytes = match DictGetBytesRaw(resolver.arena, encObj, "U") {
+		.Some(b) => b
+		.None => return .Err(PdfError.New(.InvalidFormat, "/Encrypt missing /U entry"))
+	}
+	var encMeta = true
+	let emIdx = DictLookupIdx(encObj, "EncryptMetadata")
+	if emIdx >= 0 {
+		match resolver.arena.Get(emIdx) {
+			.Bool(b) => {
+				encMeta = b
+			}
+			_ => {}
+		}
+	}
+	var strFilter = "V2"
+	var stmFilter = "V2"
+	if v == 4 {
+		match DictGetNameRaw(resolver.arena, encObj, "StrF") {
+			.Some(sf) => {
+				match DictGetResolvedCfMethod(resolver, encObj, sf) {
+					.Ok(m) => {
+						strFilter = m
+					}
+					.Err(e) => return .Err(e)
+				}
+			}
+			.None => {
+				strFilter = "Identity"
+			}
+		}
+		match DictGetNameRaw(resolver.arena, encObj, "StmF") {
+			.Some(stf) => {
+				match DictGetResolvedCfMethod(resolver, encObj, stf) {
+					.Ok(m) => {
+						stmFilter = m
+					}
+					.Err(e) => return .Err(e)
+				}
+			}
+			.None => {
+				stmFilter = "Identity"
+			}
+		}
+	}
+	.Ok(PdfEncryptInfo{
+		v: v
+		r: r
+		lengthBits: lengthBits
+		permissions: perms
+		ownerHash: oBytes
+		userHash: uBytes
+		fileId: fileId
+		encryptMetadata: encMeta
+		strFilter: strFilter
+		stmFilter: stmFilter
+		encryptObjNum: encryptObjNum
+	})
+}
+
+fun DictGetResolvedCfMethod(resolver: PdfResolver, encObj: PdfObject, cfName: String) -> String ! PdfError {
+	if cfName == "Identity" {
+		return .Ok("Identity")
+	}
+	let cfDict = try resolver.DictGetResolved(encObj, "CF")
+	let subDict = try resolver.DictGetResolved(cfDict, cfName)
+	match DictGetNameRaw(resolver.arena, subDict, "CFM") {
+		.Some(m) => {
+			if m == "V2" || m == "AESV2" || m == "None" {
+				.Ok(m)
+			} else {
+				.Err(PdfError.New(.UnsupportedEncryption, "unsupported /CFM: " + m))
+			}
+		}
+		.None => .Ok("V2")
+	}
+}
+
+fun DictGetBytesRaw(arena: PdfArena, dict: PdfObject, key: String) -> ?List[U8] {
+	let idx = DictLookupIdx(dict, key)
+	if idx < 0 {
+		return .None
+	}
+	match arena.Get(idx) {
+		.Str(b) => .Some(b)
+		_ => .None
+	}
+}

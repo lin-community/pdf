@@ -11,6 +11,8 @@ struct XRefTable {
 	entries: Map[I64, XRefKind]
 	rootObjNum: I64
 	infoObjNum: I64
+	encryptObjNum: I64
+	fileId: List[U8]
 	isEncrypted: Bool
 }
 
@@ -89,6 +91,8 @@ fun LoadXRefChain(data: Slice[U8], opts: PdfOptions, var budget: DecodeBudget) -
 	let visited: Map[I64, Bool] = Map.New()
 	var rootObjNum: I64 = -1
 	var infoObjNum: I64 = -1
+	var encryptObjNum: I64 = -1
+	var fileId: List[U8] = []
 	var isEncrypted = false
 	var curOff = startOff
 	var rev: I64 = 0
@@ -125,6 +129,12 @@ fun LoadXRefChain(data: Slice[U8], opts: PdfOptions, var budget: DecodeBudget) -
 		if step.isEncrypted {
 			isEncrypted = true
 		}
+		if encryptObjNum < 0 && step.encryptObjNum >= 0 {
+			encryptObjNum = step.encryptObjNum
+		}
+		if fileId.Len() == 0 && step.fileId.Len() > 0 {
+			fileId = step.fileId
+		}
 		if rootObjNum < 0 && step.rootObjNum >= 0 {
 			rootObjNum = step.rootObjNum
 		}
@@ -134,8 +144,8 @@ fun LoadXRefChain(data: Slice[U8], opts: PdfOptions, var budget: DecodeBudget) -
 		curOff = step.prevOff
 	}
 
-	if isEncrypted {
-		return .Err(PdfError.New(.UnsupportedEncryption, "encrypted PDF documents are not supported in pdf 0.1.0"))
+	if isEncrypted && opts.password == .None {
+		return .Err(PdfError.New(.UnsupportedEncryption, "encrypted PDF requires password (use PdfDocument.ParseWithPassword)"))
 	}
 	if rootObjNum < 0 {
 		return .Err(PdfError.New(.CorruptXref, "missing /Root entry in PDF trailer"))
@@ -145,13 +155,17 @@ fun LoadXRefChain(data: Slice[U8], opts: PdfOptions, var budget: DecodeBudget) -
 		entries: entries
 		rootObjNum: rootObjNum
 		infoObjNum: infoObjNum
-		isEncrypted: false
+		encryptObjNum: encryptObjNum
+		fileId: fileId
+		isEncrypted: isEncrypted
 	})
 }
 
 struct XRefStepResult {
 	rootObjNum: I64
 	infoObjNum: I64
+	encryptObjNum: I64
+	fileId: List[U8]
 	prevOff: I64
 	isEncrypted: Bool
 }
@@ -367,7 +381,34 @@ fun ParseXRefStreamAt(
 }
 
 fun ExtractTrailerStep(arena: PdfArena, dictObj: PdfObject, limits: PdfLimits) -> XRefStepResult ! PdfError {
-	let isEnc = DictLookupIdx(dictObj, "Encrypt") >= 0
+	let encIdx = DictLookupIdx(dictObj, "Encrypt")
+	let isEnc = encIdx >= 0
+	var encNum: I64 = -1
+	if encIdx >= 0 {
+		match arena.Get(encIdx) {
+			.Ref(n, _) => {
+				encNum = n
+			}
+			_ => {}
+		}
+	}
+	var fileId: List[U8] = []
+	let idIdx = DictLookupIdx(dictObj, "ID")
+	if idIdx >= 0 {
+		match arena.Get(idIdx) {
+			.Array(elems) => {
+				if elems.Len() > 0 {
+					match arena.Get(elems[0]) {
+						.Str(b) => {
+							fileId = b
+						}
+						_ => {}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
 	var rootNum: I64 = -1
 	let rootIdx = DictLookupIdx(dictObj, "Root")
 	if rootIdx >= 0 {
@@ -402,6 +443,8 @@ fun ExtractTrailerStep(arena: PdfArena, dictObj: PdfObject, limits: PdfLimits) -
 	.Ok(XRefStepResult{
 		rootObjNum: rootNum
 		infoObjNum: infoNum
+		encryptObjNum: encNum
+		fileId: fileId
 		prevOff: prevOff
 		isEncrypted: isEnc
 	})

@@ -51,6 +51,7 @@ def PdfLimits {
 pub struct PdfOptions {
 	pub limits: PdfLimits = PdfLimits.Default()
 	pub strictXref: Bool = false
+	pub password: ?String = .None
 }
 
 /// Flat-arena PDF object representation (no direct recursive enum variants).

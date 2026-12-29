@@ -14,11 +14,21 @@ pub struct PdfDocument {
 }
 
 def PdfDocument {
+	/// Parses an encrypted or unencrypted PDF document using the supplied user password.
+	pub fun ParseWithPassword(data: Slice[U8], password: String, opts: PdfOptions) -> PdfDocument ! PdfError {
+		let pOpts = PdfOptions{
+			limits: opts.limits
+			strictXref: opts.strictXref
+			password: .Some(password)
+		}
+		PdfDocument.Parse(data, pOpts)
+	}
+
 	/// Parses a PDF 1.4-2.0 byte slice according to `opts`.
 	///
 	/// Supports traditional `xref` tables, `/Type /XRef` compressed cross-reference streams,
-	/// `/Type /ObjStm` object streams, and incremental `/Prev` updates.
-	/// Encrypted documents (containing `/Encrypt`) return `PdfErrorKind.UnsupportedEncryption`.
+	/// `/Type /ObjStm` object streams, incremental `/Prev` updates, and Standard Security
+	/// Handler decryption (R2/R3 RC4-40/128, R4 AES-128-CBC) when `opts.password` is set.
 	pub fun Parse(data: Slice[U8], opts: PdfOptions) -> PdfDocument ! PdfError {
 		try opts.limits.Validate()
 		if data.Len() > opts.limits.maxInputBytes {
@@ -62,6 +72,53 @@ def PdfDocument {
 					}
 				}
 				.None => {}
+			}
+		}
+
+		// 1b. If encrypted, authenticate password & decrypt all direct strings/streams before ObjStm unpacking.
+		if xref.isEncrypted {
+			let pwd = match opts.password {
+				.Some(p) => p
+				.None => return .Err(PdfError.New(.UnsupportedEncryption, "encrypted PDF requires password"))
+			}
+			if xref.encryptObjNum < 0 {
+				return .Err(PdfError.New(.UnsupportedEncryption, "inline /Encrypt dictionary unsupported"))
+			}
+			let preResolver = PdfResolver{ arena: arena; objMap: objMap; limits: opts.limits }
+			let encInfo = try ParseEncryptInfo(preResolver, xref.encryptObjNum, xref.fileId)
+			let decryptCtx = try AuthenticateUserPassword(encInfo, pwd)
+			var di: I64 = 0
+			for di < keys.Len() {
+				let objNum = keys[di]
+				di += 1
+				if objNum == xref.encryptObjNum {
+					continue
+				}
+				var genNum: I64 = 0
+				match xref.entries.Get(objNum) {
+					.Some(entry) => match entry {
+						.InUse(_, g) => {
+							genNum = g
+						}
+						_ => continue
+					}
+					.None => continue
+				}
+				match objMap.Get(objNum) {
+					.Some(rawIdx) => {
+						let decIdx = try DecryptArenaObject(
+							decryptCtx,
+							objNum,
+							genNum,
+							rawIdx,
+							var arena,
+							0,
+							opts.limits.maxNestDepth,
+						)
+						objMap.Set(objNum, decIdx)
+					}
+					.None => {}
+				}
 			}
 		}
 
