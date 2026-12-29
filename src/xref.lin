@@ -198,6 +198,9 @@ fun ParseTraditionalXRef(
 				if count < 0 || count > limits.maxObjects {
 					return .Err(PdfError.At(.LimitExceeded, "xref subsection count exceeds maxObjects", firstObj, cntTok.start))
 				}
+				if firstObj > 2147483647 - count {
+					return .Err(PdfError.At(.CorruptXref, "xref subsection object range overflow", firstObj, cntTok.start))
+				}
 				if entries.Len() + count > limits.maxObjects * 2 {
 					return .Err(PdfError.At(.LimitExceeded, "total xref entries exceed limit", firstObj, cntTok.start))
 				}
@@ -212,6 +215,9 @@ fun ParseTraditionalXRef(
 					let gen = match genTok.kind {
 						.Int(v) => v
 						_ => return .Err(PdfError.At(.CorruptXref, "invalid xref entry generation", firstObj + i, genTok.start))
+					}
+					if gen < 0 || gen > 65535 {
+						return .Err(PdfError.At(.CorruptXref, "xref entry generation out of range", firstObj + i, genTok.start))
 					}
 					let flagTok = try cur.NextToken(data, limits.maxStreamBytes)
 					let flag = match flagTok.kind {
@@ -349,6 +355,12 @@ fun ParseXRefStreamAt(
 		if count < 0 || count > limits.maxObjects {
 			return .Err(PdfError.At(.LimitExceeded, "xref stream range exceeds maxObjects", firstObj, offset))
 		}
+		if firstObj > 2147483647 - count {
+			return .Err(PdfError.At(.CorruptXref, "xref stream object range overflow", firstObj, offset))
+		}
+		if entries.Len() + count > limits.maxObjects * 2 {
+			return .Err(PdfError.At(.LimitExceeded, "total xref stream entries exceed limit", firstObj, offset))
+		}
 		var i: I64 = 0
 		for i < count {
 			if pos + entrySize > decSlice.Len() {
@@ -370,6 +382,9 @@ fun ParseXRefStreamAt(
 						}
 						entries.Set(objNum, .InUse(f1, f2))
 					} else if t == 2 {
+						if f1 < 0 || f2 < 0 || f2 >= limits.maxObjStmObjects {
+							return .Err(PdfError.At(.CorruptXref, "xref stream compressed entry out of bounds", objNum, offset))
+						}
 						entries.Set(objNum, .Compressed(f1, f2))
 					}
 				}
@@ -507,6 +522,9 @@ fun DecodeStreamWithDict(
 			filters.Push(n)
 		}
 		.Array(elems) => {
+			if elems.Len() > 16 {
+				return .Err(PdfError.New(.LimitExceeded, "stream /Filter chain exceeds maximum depth of 16"))
+			}
 			var i: I64 = 0
 			for i < elems.Len() {
 				match arena.Get(elems[i]) {

@@ -182,6 +182,9 @@ fun ParseIndirectObjectAt(
 						var rawLen: I64 = -1
 						match DictGetIntRaw(arena, dictObj, "Length") {
 							.Some(lv) => {
+								if lv < 0 {
+									return .Err(PdfError.At(.CorruptStream, "negative stream /Length", objNum, streamStart))
+								}
 								rawLen = lv
 							}
 							.None => {}
