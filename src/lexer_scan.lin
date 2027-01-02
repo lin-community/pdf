@@ -1,0 +1,182 @@
+//! PDF character classification tables, `@NoGC` SIMD slice scanners, and lossy UTF-8 conversion.
+
+import core.bits as bits
+import core.simd as simd
+
+// 256-entry `.rodata` PDF character classification table:
+// bit 0 (1): PDF whitespace (0, 9, 10, 12, 13, 32)
+// bit 1 (2): PDF delimiter ( ()<>[]{}/% )
+// bit 2 (4): ASCII digit ('0'..'9')
+const PDF_CLS_WS: U8 = 1u8
+const PDF_CLS_DELIM: U8 = 2u8
+const PDF_CLS_STOP: U8 = 3u8
+const PDF_CLS_DIGIT: U8 = 4u8
+
+const PDF_CHAR_CLS: Slice[U8] = [
+	1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+	0u8, 0u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+	4u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+// 256-entry `.rodata` hex digit decode table (`-1` for non-hex).
+const PDF_HEX_LUT: Slice[I8] = [
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	10i8, 11i8, 12i8, 13i8, 14i8, 15i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	10i8, 11i8, 12i8, 13i8, 14i8, 15i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+]
+
+@Inline
+@NoGC
+fun IsPdfWhitespace(b: U8) -> Bool {
+	(PDF_CHAR_CLS[b as I64] & PDF_CLS_WS) != 0u8
+}
+
+@Inline
+@NoGC
+fun IsPdfDelimiter(b: U8) -> Bool {
+	(PDF_CHAR_CLS[b as I64] & PDF_CLS_DELIM) != 0u8
+}
+
+@Inline
+@NoGC
+fun IsPdfStop(b: U8) -> Bool {
+	(PDF_CHAR_CLS[b as I64] & PDF_CLS_STOP) != 0u8
+}
+
+@Inline
+@NoGC
+fun IsAsciiDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@Inline
+@NoGC
+fun HexVal(b: U8) -> I64 {
+	PDF_HEX_LUT[b as I64] as I64
+}
+
+/// Fast `@NoGC` check returning `true` when all bytes in `bytes` are pure ASCII (`< 0x80`).
+@NoGC
+fun IsPureAsciiSlice(bytes: Slice[U8]) -> Bool {
+	let n = bytes.Len()
+	fixed (bytes) {
+		// SAFETY: `bytes` is pinned for `n` readable bytes; SIMD loop guards `n - i >= 16`.
+		unsafe {
+			let sp = bytes.AsPtr()
+			var i: I64 = 0
+			if n >= 16 {
+				let hi = simd.U8x16.Splat(0x80u8)
+				let zero = simd.U8x16.Zero()
+				for n - i >= 16 {
+					if simd.U8x16.Load(sp + i).BitAnd(hi).EqMask(zero) != 0xFFFFu32 {
+						return false
+					}
+					i += 16
+				}
+			}
+			for i < n {
+				if *(sp + i) >= 0x80u8 {
+					return false
+				}
+				i += 1
+			}
+		}
+	}
+	true
+}
+
+/// Fast `@NoGC` SIMD scan for byte `target` starting at `start` in `data`, or `-1`.
+@NoGC
+fun FindByteInSlice(data: Slice[U8], start: I64, target: U8) -> I64 {
+	let n = data.Len()
+	if start < 0 || start >= n {
+		return -1
+	}
+	fixed (data) {
+		// SAFETY: `data` is pinned for `n` readable bytes; SIMD loop guards `n - i >= 16`.
+		unsafe {
+			let sp = data.AsPtr()
+			let tv = simd.U8x16.Splat(target)
+			var i = start
+			for n - i >= 16 {
+				let m = simd.U8x16.Load(sp + i).EqMask(tv)
+				if m != 0u32 {
+					return i + bits.TrailingZeros32(m)
+				}
+				i += 16
+			}
+			for i < n {
+				if *(sp + i) == target {
+					return i
+				}
+				i += 1
+			}
+		}
+	}
+	-1
+}
+
+fun BytesToLossyUtf8(bytes: Slice[U8]) -> String {
+	let n = bytes.Len()
+	if n == 0 {
+		return ""
+	}
+	if IsPureAsciiSlice(bytes) {
+		return String.FromBytes(bytes)
+	}
+	let sb = StringBuilder.WithCapacity(n + 8)
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < 0x80u8 {
+			sb.AppendByte(b)
+			i += 1
+		} else if (b & 0xE0u8) == 0xC0u8 && i + 1 < n && (bytes[i + 1] & 0xC0u8) == 0x80u8 {
+			sb.AppendByte(b)
+			sb.AppendByte(bytes[i + 1])
+			i += 2
+		} else if (b & 0xF0u8) == 0xE0u8 && i + 2 < n && (bytes[i + 1] & 0xC0u8) == 0x80u8 &&
+				(bytes[i + 2] & 0xC0u8) == 0x80u8 {
+			sb.AppendByte(b)
+			sb.AppendByte(bytes[i + 1])
+			sb.AppendByte(bytes[i + 2])
+			i += 3
+		} else if (b & 0xF8u8) == 0xF0u8 && i + 3 < n && (bytes[i + 1] & 0xC0u8) == 0x80u8 &&
+				(bytes[i + 2] & 0xC0u8) == 0x80u8 && (bytes[i + 3] & 0xC0u8) == 0x80u8 {
+			sb.AppendByte(b)
+			sb.AppendByte(bytes[i + 1])
+			sb.AppendByte(bytes[i + 2])
+			sb.AppendByte(bytes[i + 3])
+			i += 4
+		} else {
+			sb.AppendByte((0xC0u8 | (b >> 6)) as U8)
+			sb.AppendByte((0x80u8 | (b & 0x3Fu8)) as U8)
+			i += 1
+		}
+	}
+	sb.Build()
+}

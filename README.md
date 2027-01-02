@@ -27,14 +27,14 @@ Pure-Lin PDF 1.4–2.0 parser, stream filter decoder, Standard Security Handler 
 
 ## Requirements
 
-- **Lin**: `>= 0.22.0-rc.1`
+- **Lin**: `>= 0.22.0`
 - **Dependencies**: `"lin-community/gzip" = ">=0.3.3"`, `"lin-community/image" = ">=0.2.3"`, `"lin-community/font" = ">=0.1.5"`
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/pdf" = "0.1.3"
+"lin-community/pdf" = "0.1.5"
 ```
 
 ## Quick Start
@@ -72,16 +72,16 @@ pub fun InspectPdf(bytes: Slice[U8]) -> Unit ! pdf.PdfError {
 
 ## Performance Baselines
 
-Apple Silicon (`aarch64-macos`), `Lin 0.22.0-rc.1` (`--opt speed`, `samples=5, warmup=50ms, time=200ms`):
+Apple Silicon (`aarch64-macos`), `Lin 0.22.0` (`--opt speed`, `samples=3, warmup=50ms, time=100ms`):
 
-| Benchmark | Workload | `0.1.2` | `0.1.3` | Speedup | Allocs (`0.1.3`) |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| `BenchPdfParse50Pages` | Parse 50-page compressed PDF | 856.2 us (16.0 MB/s) | **371.9 us (37.0 MB/s)** | **2.30×** | 137.4 KB / 1221 (-67%) |
-| `BenchPdfExtractTextCjk` | Extract `TextSpan`s from CJK+EN `ToUnicode` page | 1.2 ms | **878.6 us** | **1.37×** | 148.7 KB / 2392 |
-| `BenchPdfFlatePredictDecode` | Decode 256 KiB `FlateDecode` + PNG Paeth stream | 2.8 ms (88.4 MB/s) | **2.1 ms (116.9 MB/s)** | **1.33×** | 1.0 MB / 35 |
-| `BenchPdfRoundtripParseExtract` | Parse + extract multi-page `pdf-gen` fixture | 2.2 ms (2.8 MB/s) | **1.6 ms (3.8 MB/s)** | **1.38×** | 295.1 KB / 4386 |
+| Benchmark | Workload | `0.1.5` Median | Throughput | Allocs (`0.1.5`) |
+| :--- | :--- | :---: | :---: | :---: |
+| `BenchPdfParse50Pages` | Parse 50-page compressed PDF | **393.0 us** | 35.0 MB/s | 137.4 KB / 1221 |
+| `BenchPdfExtractTextCjk` | Extract `TextSpan`s from CJK+EN `ToUnicode` page | **927.2 us** | - | 147.7 KB / 2429 |
+| `BenchPdfFlatePredictDecode` | Decode 256 KiB `FlateDecode` + PNG Paeth stream | **2.3 ms** | 108.1 MB/s | 1.0 MB / 35 |
+| `BenchPdfRoundtripParseExtract` | Parse + extract multi-page `pdf-gen` fixture | **1.7 ms** | 3.7 MB/s | 292.7 KB / 4432 |
 
-New buffer-reuse APIs (`0.1.3`, `0 breaking`): `PdfDocument.ExtractTextInto(pageIndex, var dst)` and `PdfDocument.ExtractPlainTextInto(pageIndex, dst)`.
+Buffer-reuse APIs (`0 breaking`): `PdfDocument.ExtractTextInto(pageIndex, var dst)` and `PdfDocument.ExtractPlainTextInto(pageIndex, dst)`.
 
 ## License
 

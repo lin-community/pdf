@@ -1,0 +1,354 @@
+//! PDF content-stream graphics state and operator rasterizer (`q`/`Q`, paths, colors, text, XObjects).
+
+struct RenderGs {
+	ctm: Array[F64, 6]
+	fillR: U8
+	fillG: U8
+	fillB: U8
+	strokeR: U8
+	strokeG: U8
+	strokeB: U8
+	lineWidth: F64
+	fontRes: String
+	fontSize: F64
+	charSpace: F64
+	wordSpace: F64
+	horizScale: F64
+	leading: F64
+}
+
+def RenderGs {
+	fun Initial(dpiScale: F64, pageHeightPt: F64) -> RenderGs {
+		// Map PDF user space (bottom-left origin, points) to canvas (top-left origin, pixels).
+		RenderGs{
+			ctm: [dpiScale, 0.0, 0.0, -dpiScale, 0.0, pageHeightPt * dpiScale]
+			fillR: 0u8
+			fillG: 0u8
+			fillB: 0u8
+			strokeR: 0u8
+			strokeG: 0u8
+			strokeB: 0u8
+			lineWidth: 1.0
+			fontRes: ""
+			fontSize: 12.0
+			charSpace: 0.0
+			wordSpace: 0.0
+			horizScale: 100.0
+			leading: 0.0
+		}
+	}
+}
+
+fun RasterizeStream(
+	resolver: PdfResolver,
+	streamBytes: Slice[U8],
+	resourcesIdx: I32,
+	var gs: RenderGs,
+	var budget: DecodeBudget,
+	opts: RenderOptions,
+	pixels: List[U8],
+	w: I64,
+	h: I64,
+	depth: I64,
+) -> Unit ! PdfError {
+	if depth > resolver.limits.maxContentDepth {
+		return .Err(PdfError.New(.LimitExceeded, "render content recursion exceeded maxContentDepth"))
+	}
+	let fontMap = try LoadResourcesFonts(resolver, resourcesIdx, var budget)
+	let gsStack: List[RenderGs] = []
+	let paths: List[PathSub] = []
+	var hasCur = false
+	var curPt = Pt2{ x: 0.0; y: 0.0 }
+	var tm: Array[F64, 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+	var tlm: Array[F64, 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+	let operands: List[ContentOperand] = []
+	var cur = PdfCursor.New(streamBytes.Len(), 0)
+
+	for true {
+		let tok = try cur.NextToken(streamBytes, resolver.limits.maxStreamBytes)
+		match tok.kind {
+			.Eof => break
+			.Word(op) => {
+				if op == "q" {
+					if gsStack.Len() < resolver.limits.maxContentDepth {
+						gsStack.Push(gs)
+					}
+				} else if op == "Q" {
+					if let .Some(prev) = gsStack.Pop() {
+						gs = prev
+					}
+				} else if op == "cm" && operands.Len() >= 6 {
+					let n = operands.Len()
+					let m: Array[F64, 6] = [
+						OperandAsF64(operands[n - 6], 1.0),
+						OperandAsF64(operands[n - 5], 0.0),
+						OperandAsF64(operands[n - 4], 0.0),
+						OperandAsF64(operands[n - 3], 1.0),
+						OperandAsF64(operands[n - 2], 0.0),
+						OperandAsF64(operands[n - 1], 0.0),
+					]
+					gs.ctm = MatMul6(m, gs.ctm)
+				} else if op == "w" && operands.Len() >= 1 {
+					gs.lineWidth = OperandAsF64(operands[operands.Len() - 1], 1.0)
+				} else if op == "rg" && operands.Len() >= 3 {
+					let n = operands.Len()
+					gs.fillR = ClampU8Unit(OperandAsF64(operands[n - 3], 0.0))
+					gs.fillG = ClampU8Unit(OperandAsF64(operands[n - 2], 0.0))
+					gs.fillB = ClampU8Unit(OperandAsF64(operands[n - 1], 0.0))
+				} else if op == "RG" && operands.Len() >= 3 {
+					let n = operands.Len()
+					gs.strokeR = ClampU8Unit(OperandAsF64(operands[n - 3], 0.0))
+					gs.strokeG = ClampU8Unit(OperandAsF64(operands[n - 2], 0.0))
+					gs.strokeB = ClampU8Unit(OperandAsF64(operands[n - 1], 0.0))
+				} else if op == "g" && operands.Len() >= 1 {
+					let v = ClampU8Unit(OperandAsF64(operands[operands.Len() - 1], 0.0))
+					gs.fillR = v
+					gs.fillG = v
+					gs.fillB = v
+				} else if op == "G" && operands.Len() >= 1 {
+					let v = ClampU8Unit(OperandAsF64(operands[operands.Len() - 1], 0.0))
+					gs.strokeR = v
+					gs.strokeG = v
+					gs.strokeB = v
+				} else if op == "k" && operands.Len() >= 4 {
+					let n = operands.Len()
+					let c = OperandAsF64(operands[n - 4], 0.0)
+					let m = OperandAsF64(operands[n - 3], 0.0)
+					let y = OperandAsF64(operands[n - 2], 0.0)
+					let k = OperandAsF64(operands[n - 1], 0.0)
+					gs.fillR = ClampU8Unit((1.0 - c) * (1.0 - k))
+					gs.fillG = ClampU8Unit((1.0 - m) * (1.0 - k))
+					gs.fillB = ClampU8Unit((1.0 - y) * (1.0 - k))
+				} else if op == "K" && operands.Len() >= 4 {
+					let n = operands.Len()
+					let c = OperandAsF64(operands[n - 4], 0.0)
+					let m = OperandAsF64(operands[n - 3], 0.0)
+					let y = OperandAsF64(operands[n - 2], 0.0)
+					let k = OperandAsF64(operands[n - 1], 0.0)
+					gs.strokeR = ClampU8Unit((1.0 - c) * (1.0 - k))
+					gs.strokeG = ClampU8Unit((1.0 - m) * (1.0 - k))
+					gs.strokeB = ClampU8Unit((1.0 - y) * (1.0 - k))
+				} else if op == "m" && operands.Len() >= 2 {
+					let n = operands.Len()
+					let p = TransformPoint6(
+						gs.ctm,
+						OperandAsF64(operands[n - 2], 0.0),
+						OperandAsF64(operands[n - 1], 0.0),
+					)
+					paths.Push(PathSub{ pts: [p]; closed: false })
+					curPt = p
+					hasCur = true
+				} else if op == "l" && operands.Len() >= 2 && hasCur && paths.Len() > 0 {
+					let n = operands.Len()
+					let p = TransformPoint6(
+						gs.ctm,
+						OperandAsF64(operands[n - 2], 0.0),
+						OperandAsF64(operands[n - 1], 0.0),
+					)
+					paths[paths.Len() - 1].pts.Push(p)
+					curPt = p
+				} else if op == "c" && operands.Len() >= 6 && hasCur && paths.Len() > 0 {
+					// Flatten cubic Bezier into 8 line segments.
+					let n = operands.Len()
+					let p0 = curPt
+					let p1 = TransformPoint6(
+						gs.ctm,
+						OperandAsF64(operands[n - 6], 0.0),
+						OperandAsF64(operands[n - 5], 0.0),
+					)
+					let p2 = TransformPoint6(
+						gs.ctm,
+						OperandAsF64(operands[n - 4], 0.0),
+						OperandAsF64(operands[n - 3], 0.0),
+					)
+					let p3 = TransformPoint6(
+						gs.ctm,
+						OperandAsF64(operands[n - 2], 0.0),
+						OperandAsF64(operands[n - 1], 0.0),
+					)
+					var bi: I64 = 1
+					for bi <= 8 {
+						let t = bi as F64 / 8.0
+						let u = 1.0 - t
+						let bx = u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x
+						let by = u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y
+						paths[paths.Len() - 1].pts.Push(Pt2{ x: bx; y: by })
+						bi += 1
+					}
+					curPt = p3
+				} else if op == "re" && operands.Len() >= 4 {
+					let n = operands.Len()
+					let rx = OperandAsF64(operands[n - 4], 0.0)
+					let ry = OperandAsF64(operands[n - 3], 0.0)
+					let rw = OperandAsF64(operands[n - 2], 0.0)
+					let rh = OperandAsF64(operands[n - 1], 0.0)
+					let p0 = TransformPoint6(gs.ctm, rx, ry)
+					let p1 = TransformPoint6(gs.ctm, rx + rw, ry)
+					let p2 = TransformPoint6(gs.ctm, rx + rw, ry + rh)
+					let p3 = TransformPoint6(gs.ctm, rx, ry + rh)
+					paths.Push(PathSub{ pts: [p0, p1, p2, p3]; closed: true })
+					curPt = p0
+					hasCur = true
+				} else if op == "h" && paths.Len() > 0 {
+					paths[paths.Len() - 1].closed = true
+				} else if op == "f" || op == "F" || op == "f*" {
+					FillPathsScanline(pixels, w, h, paths, gs.fillR, gs.fillG, gs.fillB)
+					paths.Clear()
+					hasCur = false
+				} else if op == "S" || op == "s" {
+					if op == "s" && paths.Len() > 0 {
+						paths[paths.Len() - 1].closed = true
+					}
+					let sc = SqrtApprox(gs.ctm[0] * gs.ctm[0] + gs.ctm[1] * gs.ctm[1])
+					StrokePaths(pixels, w, h, paths, gs.strokeR, gs.strokeG, gs.strokeB, gs.lineWidth * sc)
+					paths.Clear()
+					hasCur = false
+				} else if op == "B" || op == "B*" || op == "b" || op == "b*" {
+					if (op == "b" || op == "b*") && paths.Len() > 0 {
+						paths[paths.Len() - 1].closed = true
+					}
+					FillPathsScanline(pixels, w, h, paths, gs.fillR, gs.fillG, gs.fillB)
+					let sc = SqrtApprox(gs.ctm[0] * gs.ctm[0] + gs.ctm[1] * gs.ctm[1])
+					StrokePaths(pixels, w, h, paths, gs.strokeR, gs.strokeG, gs.strokeB, gs.lineWidth * sc)
+					paths.Clear()
+					hasCur = false
+				} else if op == "n" {
+					paths.Clear()
+					hasCur = false
+				} else if op == "BT" {
+					tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+					tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+				} else if op == "Tf" && operands.Len() >= 2 {
+					let n = operands.Len()
+					gs.fontRes = OperandAsName(operands[n - 2])
+					gs.fontSize = OperandAsF64(operands[n - 1], 12.0)
+				} else if op == "Td" && operands.Len() >= 2 {
+					let n = operands.Len()
+					tlm = MatMul6(
+						[
+							1.0,
+							0.0,
+							0.0,
+							1.0,
+							OperandAsF64(operands[n - 2], 0.0),
+							OperandAsF64(operands[n - 1], 0.0),
+						],
+						tlm,
+					)
+					tm = tlm
+				} else if op == "TD" && operands.Len() >= 2 {
+					let n = operands.Len()
+					let ty = OperandAsF64(operands[n - 1], 0.0)
+					gs.leading = -ty
+					tlm = MatMul6([1.0, 0.0, 0.0, 1.0, OperandAsF64(operands[n - 2], 0.0), ty], tlm)
+					tm = tlm
+				} else if op == "Tm" && operands.Len() >= 6 {
+					let n = operands.Len()
+					let m: Array[F64, 6] = [
+						OperandAsF64(operands[n - 6], 1.0),
+						OperandAsF64(operands[n - 5], 0.0),
+						OperandAsF64(operands[n - 4], 0.0),
+						OperandAsF64(operands[n - 3], 1.0),
+						OperandAsF64(operands[n - 2], 0.0),
+						OperandAsF64(operands[n - 1], 0.0),
+					]
+					tm = m
+					tlm = m
+				} else if op == "T*" {
+					tlm = MatMul6([1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading], tlm)
+					tm = tlm
+				} else if op == "Tj" && operands.Len() >= 1 {
+					if let .Some(f) = opts.font {
+						match operands[operands.Len() - 1] {
+							.Str(raw) => {
+								let fInfo = match fontMap.Get(gs.fontRes) {
+									.Some(fi) => fi
+									.None => FontInfo.Empty(gs.fontRes)
+								}
+								let text = fInfo.DecodeBytes(raw.AsSlice())
+								let trm = MatMul6(tm, gs.ctm)
+								let pos = TransformPoint6(trm, 0.0, 0.0)
+								let sc = SqrtApprox(trm[0] * trm[0] + trm[1] * trm[1])
+								DrawTextGlyphs(
+									pixels,
+									w,
+									h,
+									f,
+									text,
+									pos.x,
+									pos.y,
+									gs.fontSize * sc,
+									gs.fillR,
+									gs.fillG,
+									gs.fillB,
+								)
+							}
+							_ => {}
+						}
+					}
+				} else if op == "Do" && operands.Len() >= 1 && resourcesIdx >= 0 {
+					let xoName = OperandAsName(operands[operands.Len() - 1])
+					let resObj = resolver.arena.Get(resourcesIdx)
+					let xoDict = try resolver.DictGetResolved(resObj, "XObject")
+					let xoRefIdx = DictLookupIdx(xoDict, xoName)
+					if xoRefIdx >= 0 {
+						let xoObj = try resolver.ResolveObj(xoRefIdx)
+						match xoObj {
+							.Stream(xdi, xRaw) => {
+								let xDict = resolver.arena.Get(xdi)
+								let sub = match DictGetNameRaw(resolver.arena, xDict, "Subtype") {
+									.Some(s) => s
+									.None => ""
+								}
+								if sub == "Image" {
+									if let .Some(imgTuple) = DecodeImageXObjectToRgba(resolver, xDict, xRaw.AsSlice(), var budget) {
+										BlitImageXObject(
+											pixels,
+											w,
+											h,
+											gs.ctm,
+											imgTuple.0,
+											imgTuple.1,
+											imgTuple.2.AsSlice(),
+										)
+									}
+								} else if sub == "Form" {
+									let xDec = try DecodeStreamWithDict(resolver.arena, xDict, xRaw.AsSlice(), var budget)
+									var childGs = gs
+									let childResIdx = try resolver.DictGetResolvedIdx(xDict, "Resources")
+									let effRes = if childResIdx >= 0 {
+										childResIdx
+									} else {
+										resourcesIdx
+									}
+									try RasterizeStream(
+										resolver,
+										xDec.AsSlice(),
+										effRes,
+										var childGs,
+										var budget,
+										opts,
+										pixels,
+										w,
+										h,
+										depth + 1,
+									)
+								}
+							}
+							_ => {}
+						}
+					}
+				}
+				operands.Clear()
+			}
+			_ => {
+				if operands.Len() > 1024 {
+					operands.Clear()
+				}
+				let operand = try ReadContentOperand(streamBytes, tok, var cur, resolver.limits, 0)
+				operands.Push(operand)
+			}
+		}
+	}
+	.Ok(.())
+}

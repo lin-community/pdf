@@ -1,0 +1,408 @@
+//! Compressed `/Type /XRef` streams, trailer extraction, stream filter dispatch, and `/Type /ObjStm` unpacking.
+
+enum XRefKind {
+	Free
+	InUse(I64, I64) // (byteOffset, genNum)
+	Compressed(I64, I64) // (objStmNum, indexInStm)
+}
+
+struct XRefStepResult {
+	rootObjNum: I64
+	infoObjNum: I64
+	encryptObjNum: I64
+	fileId: List[U8]
+	prevOff: I64
+	isEncrypted: Bool
+}
+
+fun ReadBigEndianInt(bytes: Slice[U8], pos: I64, width: I64, defaultVal: I64) -> I64 {
+	if width == 0 {
+		return defaultVal
+	}
+	var v: I64 = 0
+	var i: I64 = 0
+	for i < width {
+		v = (v << 8) | (bytes[pos + i] as I64)
+		i += 1
+	}
+	v
+}
+
+fun ParseXRefStreamAt(
+	data: Slice[U8],
+	offset: I64,
+	var arena: PdfArena,
+	var entries: Map[I64, XRefKind],
+	limits: PdfLimits,
+	var budget: DecodeBudget,
+) -> XRefStepResult ! PdfError {
+	let stmIdx = try ParseIndirectObjectAt(data, offset, -1, var arena, limits)
+	let stmObj = arena.Get(stmIdx)
+	let dictIdx = match stmObj {
+		.Stream(di, _) => di
+		_ => return .Err(PdfError.At(.CorruptXref, "expected xref stream object", -1, offset))
+	}
+	let dictObj = arena.Get(dictIdx)
+	match DictGetNameRaw(arena, dictObj, "Type") {
+		.Some(t) => {
+			if t != "XRef" {
+				return .Err(PdfError.At(.CorruptXref, "stream object is not /Type /XRef", -1, offset))
+			}
+		}
+		.None => return .Err(PdfError.At(.CorruptXref, "xref stream missing /Type /XRef", -1, offset))
+	}
+	let step = try ExtractTrailerStep(arena, dictObj, limits)
+	if step.isEncrypted {
+		return .Ok(step)
+	}
+	let emptyRaw: List[U8] = []
+	let rawBytes = match stmObj {
+		.Stream(_, rb) => rb
+		_ => emptyRaw
+	}
+	let decoded = try DecodeStreamWithDict(arena, dictObj, rawBytes.AsSlice(), var budget)
+	let wIdx = DictLookupIdx(dictObj, "W")
+	if wIdx < 0 {
+		return .Err(PdfError.At(.CorruptXref, "xref stream missing /W array", -1, offset))
+	}
+	let wArr = match arena.Get(wIdx) {
+		.Array(elems) => elems
+		_ => return .Err(PdfError.At(.CorruptXref, "xref stream /W must be an array", -1, offset))
+	}
+	if wArr.Len() != 3 {
+		return .Err(PdfError.At(.CorruptXref, "xref stream /W must have 3 elements", -1, offset))
+	}
+	let w0 = OptI64Or(PdfNumberAsI64(arena.Get(wArr[0])), -1)
+	let w1 = OptI64Or(PdfNumberAsI64(arena.Get(wArr[1])), -1)
+	let w2 = OptI64Or(PdfNumberAsI64(arena.Get(wArr[2])), -1)
+	if w0 < 0 || w1 < 0 || w2 < 0 || w0 > 8 || w1 > 8 || w2 > 8 {
+		return .Err(PdfError.At(.CorruptXref, "invalid xref stream /W widths", -1, offset))
+	}
+	let entrySize = w0 + w1 + w2
+	if entrySize <= 0 {
+		return .Err(PdfError.At(.CorruptXref, "xref stream /W sum must be positive", -1, offset))
+	}
+	let size = OptI64Or(DictGetIntRaw(arena, dictObj, "Size"), 0)
+	let ranges: List[I64] = []
+	let indexIdx = DictLookupIdx(dictObj, "Index")
+	if indexIdx >= 0 {
+		match arena.Get(indexIdx) {
+			.Array(elems) => {
+				if elems.Len() % 2 != 0 {
+					return .Err(PdfError.At(.CorruptXref, "xref stream /Index must have even length", -1, offset))
+				}
+				var k: I64 = 0
+				for k < elems.Len() {
+					let rv = OptI64Or(PdfNumberAsI64(arena.Get(elems[k])), -1)
+					if rv < 0 {
+						return .Err(PdfError.At(.CorruptXref, "negative value in xref stream /Index", -1, offset))
+					}
+					ranges.Push(rv)
+					k += 1
+				}
+			}
+			_ => return .Err(PdfError.At(.CorruptXref, "xref stream /Index must be an array", -1, offset))
+		}
+	} else {
+		ranges.Push(0)
+		ranges.Push(size)
+	}
+
+	var pos: I64 = 0
+	var ri: I64 = 0
+	let decSlice = decoded.AsSlice()
+	for ri < ranges.Len() {
+		let firstObj = ranges[ri]
+		let count = ranges[ri + 1]
+		ri += 2
+		if count < 0 || count > limits.maxObjects {
+			return .Err(PdfError.At(.LimitExceeded, "xref stream range exceeds maxObjects", firstObj, offset))
+		}
+		if firstObj > 2147483647 - count {
+			return .Err(PdfError.At(.CorruptXref, "xref stream object range overflow", firstObj, offset))
+		}
+		if entries.Len() + count > limits.maxObjects * 2 {
+			return .Err(PdfError.At(.LimitExceeded, "total xref stream entries exceed limit", firstObj, offset))
+		}
+		var i: I64 = 0
+		for i < count {
+			if pos + entrySize > decSlice.Len() {
+				return .Err(PdfError.At(.CorruptXref, "truncated xref stream data", firstObj + i, offset))
+			}
+			let t = ReadBigEndianInt(decSlice, pos, w0, 1)
+			let f1 = ReadBigEndianInt(decSlice, pos + w0, w1, 0)
+			let f2 = ReadBigEndianInt(decSlice, pos + w0 + w1, w2, 0)
+			pos += entrySize
+			let objNum = firstObj + i
+			match entries.Get(objNum) {
+				.Some(_) => {}
+				.None => {
+					if t == 0 {
+						entries.Set(objNum, .Free)
+					} else if t == 1 {
+						if f1 < 0 || f1 >= data.Len() {
+							return .Err(PdfError.At(.CorruptXref, "xref stream entry offset out of bounds", objNum, f1))
+						}
+						entries.Set(objNum, .InUse(f1, f2))
+					} else if t == 2 {
+						if f1 < 0 || f2 < 0 || f2 >= limits.maxObjStmObjects {
+							return .Err(PdfError.At(.CorruptXref, "xref stream compressed entry out of bounds", objNum, offset))
+						}
+						entries.Set(objNum, .Compressed(f1, f2))
+					}
+				}
+			}
+			i += 1
+		}
+	}
+	.Ok(step)
+}
+
+fun ExtractTrailerStep(arena: PdfArena, dictObj: PdfObject, limits: PdfLimits) -> XRefStepResult ! PdfError {
+	let encIdx = DictLookupIdx(dictObj, "Encrypt")
+	let isEnc = encIdx >= 0
+	var encNum: I64 = -1
+	if encIdx >= 0 {
+		match arena.Get(encIdx) {
+			.Ref(n, _) => {
+				encNum = n
+			}
+			_ => {}
+		}
+	}
+	var fileId: List[U8] = []
+	let idIdx = DictLookupIdx(dictObj, "ID")
+	if idIdx >= 0 {
+		match arena.Get(idIdx) {
+			.Array(elems) => {
+				if elems.Len() > 0 {
+					match arena.Get(elems[0]) {
+						.Str(b) => {
+							fileId = b
+						}
+						_ => {}
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	var rootNum: I64 = -1
+	let rootIdx = DictLookupIdx(dictObj, "Root")
+	if rootIdx >= 0 {
+		match arena.Get(rootIdx) {
+			.Ref(n, _) => {
+				rootNum = n
+			}
+			_ => {}
+		}
+	}
+	var infoNum: I64 = -1
+	let infoIdx = DictLookupIdx(dictObj, "Info")
+	if infoIdx >= 0 {
+		match arena.Get(infoIdx) {
+			.Ref(n, _) => {
+				infoNum = n
+			}
+			_ => {}
+		}
+	}
+	var prevOff: I64 = -1
+	match DictGetIntRaw(arena, dictObj, "Prev") {
+		.Some(p) => {
+			if p < 0 {
+				return .Err(PdfError.At(.CorruptXref, "negative /Prev xref offset", -1, p))
+			}
+			prevOff = p
+		}
+		.None => {}
+	}
+	_ = limits
+	.Ok(XRefStepResult{
+		rootObjNum: rootNum
+		infoObjNum: infoNum
+		encryptObjNum: encNum
+		fileId: fileId
+		prevOff: prevOff
+		isEncrypted: isEnc
+	})
+}
+
+fun ParseDecodeParmsDict(arena: PdfArena, dictObj: PdfObject) -> DecodeParms {
+	let mutParms = DecodeParms{}
+	var res = mutParms
+	match DictGetIntRaw(arena, dictObj, "Predictor") {
+		.Some(v) => {
+			res.predictor = v
+		}
+		.None => {}
+	}
+	match DictGetIntRaw(arena, dictObj, "Colors") {
+		.Some(v) => {
+			res.colors = v
+		}
+		.None => {}
+	}
+	match DictGetIntRaw(arena, dictObj, "BitsPerComponent") {
+		.Some(v) => {
+			res.bitsPerComponent = v
+		}
+		.None => {}
+	}
+	match DictGetIntRaw(arena, dictObj, "Columns") {
+		.Some(v) => {
+			res.columns = v
+		}
+		.None => {}
+	}
+	match DictGetIntRaw(arena, dictObj, "EarlyChange") {
+		.Some(v) => {
+			res.earlyChange = v
+		}
+		.None => {}
+	}
+	res
+}
+
+fun DecodeStreamWithDict(
+	arena: PdfArena,
+	dictObj: PdfObject,
+	raw: Slice[U8],
+	var budget: DecodeBudget,
+) -> List[U8] ! PdfError {
+	let filterIdx = DictLookupIdx(dictObj, "Filter")
+	if filterIdx < 0 {
+		try budget.Consume(raw.Len())
+		let out = List[U8].WithCapacity(raw.Len())
+		if raw.Len() > 0 {
+			out.AppendSlice(raw)
+		}
+		return .Ok(out)
+	}
+	let filters: List[String] = []
+	match arena.Get(filterIdx) {
+		.Name(n) => {
+			filters.Push(n)
+		}
+		.Array(elems) => {
+			if elems.Len() > 16 {
+				return .Err(PdfError.New(.LimitExceeded, "stream /Filter chain exceeds maximum depth of 16"))
+			}
+			var i: I64 = 0
+			for i < elems.Len() {
+				match arena.Get(elems[i]) {
+					.Name(n) => {
+						filters.Push(n)
+					}
+					_ => return .Err(PdfError.New(.CorruptStream, "non-name element in /Filter array"))
+				}
+				i += 1
+			}
+		}
+		_ => return .Err(PdfError.New(.CorruptStream, "invalid /Filter value"))
+	}
+	let dpIdx = DictLookupIdx(dictObj, "DecodeParms")
+	let parmsList: List[DecodeParms] = []
+	if dpIdx >= 0 {
+		match arena.Get(dpIdx) {
+			.Dict(_) => {
+				parmsList.Push(ParseDecodeParmsDict(arena, arena.Get(dpIdx)))
+			}
+			.Array(elems) => {
+				var i: I64 = 0
+				for i < elems.Len() {
+					let item = arena.Get(elems[i])
+					match item {
+						.Dict(_) => {
+							parmsList.Push(ParseDecodeParmsDict(arena, item))
+						}
+						_ => {
+							parmsList.Push(DecodeParms{})
+						}
+					}
+					i += 1
+				}
+			}
+			_ => {}
+		}
+	}
+	var curBuf = List[U8].WithCapacity(raw.Len())
+	if raw.Len() > 0 {
+		curBuf.AppendSlice(raw)
+	}
+	var fi: I64 = 0
+	for fi < filters.Len() {
+		let p = if fi < parmsList.Len() {
+			parmsList[fi]
+		} else {
+			DecodeParms{}
+		}
+		curBuf = try DecodeFilterStream(filters[fi], curBuf.AsSlice(), p, var budget)
+		fi += 1
+	}
+	.Ok(curBuf)
+}
+
+fun UnpackObjStm(
+	stmObjNum: I64,
+	dictObj: PdfObject,
+	decoded: Slice[U8],
+	var arena: PdfArena,
+	limits: PdfLimits,
+	var outObjects: Map[I64, I32],
+) -> Unit ! PdfError {
+	let n = OptI64Or(DictGetIntRaw(arena, dictObj, "N"), -1)
+	let first = OptI64Or(DictGetIntRaw(arena, dictObj, "First"), -1)
+	if n < 0 || n > limits.maxObjStmObjects {
+		return .Err(PdfError.At(.LimitExceeded, "ObjStm /N exceeds maxObjStmObjects", stmObjNum, -1))
+	}
+	if first < 0 || first > decoded.Len() {
+		return .Err(PdfError.At(.CorruptXref, "ObjStm /First offset out of bounds", stmObjNum, first))
+	}
+	var hdrCur = PdfCursor.Range(decoded.Len(), 0, first)
+	let nums: List[I64] = []
+	let offs: List[I64] = []
+	var i: I64 = 0
+	for i < n {
+		let numTok = try hdrCur.NextToken(decoded, 64)
+		let oNum = match numTok.kind {
+			.Int(v) => v
+			_ => return .Err(PdfError.At(.CorruptXref, "ObjStm header missing object number", stmObjNum, numTok.start))
+		}
+		let offTok = try hdrCur.NextToken(decoded, 64)
+		let relOff = match offTok.kind {
+			.Int(v) => v
+			_ => return .Err(PdfError.At(.CorruptXref, "ObjStm header missing object offset", stmObjNum, offTok.start))
+		}
+		if oNum < 0 || relOff < 0 || first + relOff > decoded.Len() {
+			return .Err(PdfError.At(.CorruptXref, "ObjStm entry offset out of bounds", stmObjNum, relOff))
+		}
+		nums.Push(oNum)
+		offs.Push(relOff)
+		i += 1
+	}
+	var j: I64 = 0
+	for j < n {
+		let start = first + offs[j]
+		let end = if j + 1 < n {
+			first + offs[j + 1]
+		} else {
+			decoded.Len()
+		}
+		let parseEnd = if end >= start && end <= decoded.Len() {
+			end
+		} else {
+			decoded.Len()
+		}
+		var objCur = PdfCursor.Range(decoded.Len(), start, parseEnd)
+		let objIdx = try ParsePdfObject(decoded, var objCur, var arena, limits, 0)
+		match outObjects.Get(nums[j]) {
+			.Some(_) => {}
+			.None => {
+				outObjects.Set(nums[j], objIdx)
+			}
+		}
+		j += 1
+	}
+	.Ok(.())
+}

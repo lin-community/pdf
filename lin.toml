@@ -1,6 +1,6 @@
 [package]
 name = "pdf"
-version = "0.1.4"
+version = "0.1.5"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin PDF 1.4-2.0 parser, stream filter decoder (Flate/Predictor, ASCIIHex, ASCII85, LZW, RunLength, DCT), ToUnicode CMap CJK/Latin text and coordinate extractor, outlines, metadata, and basic AcroForm reader."
